@@ -5,9 +5,12 @@
 // How it works (all through the game's own exported functions, resolved by name with dlsym):
 //   * Requests are queued by the UI (render thread) and executed on the game's coach tick, CCH_UpdateCoaches(float),
 //     which runs on the game's AI thread - so the game functions are never called from the wrong thread.
-//   * OFFENSE: 4 quick plays + up to 12 plays of the team's playbook. A play is called with
-//     Playbook_HandleOffensePlayCalled(team, callId, ballHandlerPosition) + EVT_OffensivePlayCalled(...), once
-//     Play_IsPlayIdValidToRun(id) says the play can start (live ball / inbound).
+//   * OFFENSE: 3 quick plays (pick and roll / isolation / post up) + the default quick play + up to 12 plays of the team's
+//     playbook. A play is called with Playbook_HandleOffensePlayCalled(team, callId, ballHandlerPosition) once
+//     Play_IsPlayIdValidToRun(id) says the play can start and the user's team is on offense. The game's coach tick then
+//     sets the play up and raises EVT_OffensivePlayCalled itself.
+//     Quick-play ids: bits 4-19 = quick-play index, bits 20-22 = position of the ball holder, bits 23-25 = 2nd player's position.
+//     The game only starts a quick play while the real ball holder is the player at the first position.
 //   * DEFENSE: 8 sets (man, 2-3, 3-2, 1-3-1 zone, half/full press, half/full trap). A set is called with
 //     Playbook_HandleDefensePlayCalled(team, (idx << 4) | 7) + CCH_SetupTeamDefenseNoDelay(), then locked so the AI's own
 //     picker (Def_Call{Fullcourt,Halfcourt,Transition}Set) keeps returning it until it is released.
@@ -48,7 +51,6 @@ static void    *(*f_GetTeam)(int)             = nullptr;   // AI_GetTeam(PLAYERD
 static unsigned (*f_PbDefSet)(int)            = nullptr;   // Playbook_GetDefenseSet(PLAYBOOK_DEFENSE) -> DEF_SET
 static void     (*f_HandleDef)(void *, unsigned) = nullptr;           // Playbook_HandleDefensePlayCalled(AI_TEAM*, id)
 static void     (*f_HandleOff)(void *, unsigned, int) = nullptr;      // Playbook_HandleOffensePlayCalled(AI_TEAM*, id, pos)
-static void     (*f_EvtOff)(void *, unsigned, int)    = nullptr;      // EVT_OffensivePlayCalled(AI_TEAM*, id, bool)
 static void     (*f_DefNoDelay)()             = nullptr;   // CCH_SetupTeamDefenseNoDelay()
 static int      (*f_CurSet)(void *)           = nullptr;   // Def_GetCurrentSet(AI_TEAM*)
 static int      (*f_IsPress)(int)             = nullptr;   // Def_IsBackcourtPressureSet(DEF_SET)
@@ -66,6 +68,8 @@ static void     (*f_SetVisionMode)(int)       = nullptr;   // GlobalData_SetPlay
 static void     (*f_SetMsgs)(int)             = nullptr;   // GlobalData_SetPlaycallMessages(SHOWTYPE)
 static int      (*f_InProgress)()             = nullptr;   // Game_IsInProgress()
 static int      (*f_IsPaused)()               = nullptr;   // Game_IsPaused() / Game_IsGamePaused()
+static void    *(*f_BallHandler)()            = nullptr;   // Cch_GetPlayerGameBallHandlerOrPassReceiver() -> AI_PLAYER* (who holds the ball / receives the pass)
+static void     *g_refData                    = nullptr;   // gRef_Data (exported data): +0x50 = AI_TEAM* on offense, +0x58 = on defense
 
 static inline bool B(int r) { return (r & 1) != 0; }       // the game's bools only guarantee the low bit
 
@@ -133,16 +137,26 @@ static int detect_side() {
   return -1;
 }
 
-// position of the player with the ball, read from the team object (offsets found by studying how another mod calls
-// the same function); 0 if the pointers do not look valid
-static int ball_handler_pos(void *team) {
-  // team + 96 -> object A; A + 56 -> object B; the position (0..4) is the int at B + 2952
-  uintptr_t p1 = 0, p2 = 0; unsigned pos = 0;
+// Position (0..4) of the player who really has the ball (or is receiving a pass), or -1 if nobody does / unreadable.
+// The game starts a quick play only when the ball holder IS the play's first player, so this must be the real ball holder,
+// not the AI's "designated" play ball handler (team->orders+0x38, picked at the start of the possession, can be stale).
+static int ball_handler_pos() {
   static int failLogs = 0;
-  if (!team || !safe_read((char *)team + 96, &p1, sizeof p1) || p1 < 0x100000) { if (failLogs++ < 3) pblog("pos: team+96 not readable"); return 0; }
-  if (!safe_read((char *)p1 + 56, &p2, sizeof p2) || p2 < 0x100000) { if (failLogs++ < 3) pblog("pos: +56 not readable"); return 0; }
-  if (!safe_read((char *)p2 + 2952, &pos, sizeof pos) || pos >= 5) { if (failLogs++ < 3) pblog("pos: value %u not a position", pos); return 0; }
+  if (!f_BallHandler) return -1;
+  void *pl = f_BallHandler();
+  unsigned pos = 99;
+  if (!pl || (uintptr_t)pl < 0x100000 || !safe_read((char *)pl + 2952, &pos, sizeof pos) || pos >= 5) {   // AI_PLAYER::position
+    if (failLogs++ < 3) pblog("pos: no ball handler (player=%p value=%u)", pl, pos);
+    return -1;
+  }
   return (int)pos;
+}
+
+// the team that is on offense right now (the game only accepts offense play calls for this team), or null
+static void *offense_team() {
+  void *t = nullptr;
+  if (!g_refData || !safe_read((char *)g_refData + 0x50, &t, sizeof t) || (uintptr_t)t < 0x100000) return nullptr;
+  return t;
 }
 
 // ---------------------------------------------------------------- offense slot list
@@ -150,12 +164,17 @@ static void rebuild_off(int side) {
   if (side < 0 || side > 1 || !f_GetPlay) return;
   OffSlot tmp[16]; memset(tmp, 0, sizeof tmp);
   int n = 0;
-  for (int q = 0; q < 4; q++) {                                     // 4 quick plays
-    unsigned id = f_QpId ? f_QpId(q + 1) : 0;
-    if (!id) id = QP_DEFAULT[q];
+  // Quick plays (checked against the game's QuickPlay_Setup): 1 = pick and roll, 2 = isolation, 3 = post up.
+  // QUICK_PLAY 4 (id 0x35) is rejected by the game's setup and can never start, so it is not offered.
+  // The 4th entry is id 0x45 = QUICK_PLAY 0, the game's default quick play (it does not need a matching ball handler).
+  static const char *QPNAME[4] = {"QUICK: PICK & ROLL", "QUICK: ISOLATION", "QUICK: POST UP", "QUICK: DEFAULT"};
+  for (int q = 0; q < 4; q++) {
+    unsigned id = 0;
+    if (q < 3) { id = f_QpId ? f_QpId(q + 1) : 0; if (!id) id = QP_DEFAULT[q]; }
+    else id = 0x45;
     tmp[n].id = id;
     tmp[n].crc = f_IdCrc ? f_IdCrc(id) : 0;
-    snprintf(tmp[n].name, sizeof tmp[n].name, "QUICK PLAY %d", q + 1);
+    snprintf(tmp[n].name, sizeof tmp[n].name, "%s", QPNAME[q]);
     n++;
   }
   int teamPb = f_TeamPb ? f_TeamPb(side) : 0;
@@ -195,21 +214,30 @@ static void exec_off(int side, int row) {
   if (f_ValidRun && !B(f_ValidRun(s.id))) { setmsg("waiting: %s needs a live ball / inbound", s.name); return; }
   void *team = f_GetTeam ? f_GetTeam(side) : nullptr;
   if (!team) { setmsg("no team object for side %d", side); q_off = -1; return; }
-  int pos = ball_handler_pos(team);
+  // the game silently ignores an offense call for a team that is not on offense: wait until it is (the request expires)
+  void *off = offense_team();
+  if (off && off != team) { setmsg("waiting: your team is not on offense"); return; }
+  const bool quick = (s.id & 0xf) == 5;
+  int pos = 0;
   unsigned callId = s.id;
-  if ((s.id & 0xf) == 5) {                                          // quick-play style ids carry the ball handler's position
-    callId = (s.id & 0x000FFFF5u) | ((unsigned)pos << 20);
-    callId += (pos == 4) ? 0x1800000u : 0x2000000u;
+  if (quick) {                                                      // quick-play ids carry two positions: bits 20-22 and 23-25
+    pos = ball_handler_pos();
+    if (pos < 0) { setmsg("waiting: %s needs a player with the ball", s.name); return; }
+    const unsigned pos2 = (pos == 4) ? 3u : 4u;                     // 2nd player: the big man (PF when the big man has the ball)
+    callId = (s.id & 0xFFFFFu) | ((unsigned)pos << 20) | (pos2 << 23);
+  } else {
+    pos = ball_handler_pos();
+    if (pos < 0) pos = 0;
   }
   if (f_SetOffPc) f_SetOffPc(1);                                    // manual play calling, no on-screen spam
   if (f_SetVision) f_SetVision(0);
   if (f_SetVisionMode) f_SetVisionMode(1);
   if (f_SetMsgs) f_SetMsgs(0);
+  // The game starts the play itself from its coach tick and raises EVT_OffensivePlayCalled on its own, so only the call is made here.
   f_HandleOff(team, callId, pos);
-  if (f_EvtOff) f_EvtOff(team, callId, 0);
   q_off = -1;
   setmsg("OFF: %s", s.name);
-  pblog("offense side=%d row=%d id=0x%x callId=0x%x pos=%d team=%p", side, row, s.id, callId, pos, team);
+  pblog("offense side=%d row=%d id=0x%x callId=0x%x pos=%d team=%p offTeam=%p", side, row, s.id, callId, pos, team, off);
 }
 
 static void exec_def(int side, int slot) {
@@ -305,7 +333,7 @@ static bool hook1(void *h, const char *name, void *repl, void **orig) {
 void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   if (g_ready) return;
   s_log = logfn;
-  pblog("playbook module v1.1");
+  pblog("playbook module v1.2");
   if (gameLib && gameLib[0]) snprintf(PB_GAME_LIB, sizeof PB_GAME_LIB, "%s", gameLib);
   void *h = dlopen(PB_GAME_LIB, RTLD_NOW | RTLD_NOLOAD);
   if (!h) { pblog("game library not loaded (%s)", PB_GAME_LIB); return; }
@@ -315,7 +343,6 @@ void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   sym(h, "_Z22Playbook_GetDefenseSet16PLAYBOOK_DEFENSE", f_PbDefSet);
   sym(h, "_Z32Playbook_HandleDefensePlayCalledP7AI_TEAMj", f_HandleDef);
   sym(h, "_Z32Playbook_HandleOffensePlayCalledP7AI_TEAMj18AI_PLAYER_POSITION", f_HandleOff);
-  sym(h, "_Z23EVT_OffensivePlayCalledP7AI_TEAMj5_bool", f_EvtOff);
   sym(h, "_Z27CCH_SetupTeamDefenseNoDelayv", f_DefNoDelay);
   sym(h, "_Z17Def_GetCurrentSetP7AI_TEAM", f_CurSet);
   sym(h, "_Z26Def_IsBackcourtPressureSet7DEF_SET", f_IsPress);
@@ -334,10 +361,14 @@ void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   sym(h, "_Z17Game_IsInProgressv", f_InProgress);
   sym(h, "_Z13Game_IsPausedv", f_IsPaused);
   if (!f_IsPaused) sym(h, "_Z18Game_IsGamePausedv", f_IsPaused);
+  sym(h, "_Z42Cch_GetPlayerGameBallHandlerOrPassReceiverv", f_BallHandler);
+  g_refData = dlsym(h, "gRef_Data");
 
   const bool ok = f_GetTeam && f_HandleOff && f_HandleDef && f_GetPlay;
   pblog("symbols: team=%p handleOff=%p handleDef=%p getPlay=%p ctrl=%p valid=%p press=%p", (void *)f_GetTeam, (void *)f_HandleOff,
         (void *)f_HandleDef, (void *)f_GetPlay, (void *)f_CtrlTeam, (void *)f_ValidRun, (void *)f_IsPress);
+  pblog("symbols2: ballHandler=%p refData=%p", (void *)f_BallHandler, g_refData);
+  if (!f_BallHandler) pblog("Cch_GetPlayerGameBallHandlerOrPassReceiver missing - quick plays will not start");
   if (!ok) { pblog("required symbols missing - PLAY tab disabled"); return; }
 
   if (f_PbDefSet) {                                                 // real DEF_SET values for this game build
