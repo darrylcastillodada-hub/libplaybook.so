@@ -1,0 +1,72 @@
+name: Build libplaybook.so
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "Using NDK: $NDK"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+      - name: Build
+        run: cmake --build build -j
+      - name: Strip
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          "$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded build/libplaybook.so
+          ls -l build/libplaybook.so
+
+      # The lib may only depend on libs every Android phone has.
+      - name: Check dependencies (system libs only)
+        run: |
+          readelf -d build/libplaybook.so | grep NEEDED | sed 's/.*\[\(.*\)\]/\1/' | tee needed.txt
+          BAD=$(grep -v -x -E 'libGLESv3\.so|libEGL\.so|libandroid\.so|liblog\.so|libdl\.so|libz\.so|libm\.so|libc\.so' needed.txt || true)
+          if [ -n "$BAD" ]; then echo "NOT a system lib:"; echo "$BAD"; exit 1; fi
+          echo "OK: only system libs."
+
+      # Drop-in carriers: the NDK's libc++_shared.so (the game already depends on a file with that name) with extra dependencies,
+      # so the lib is loaded without any smali / dex change. Copy the files into lib/arm64-v8a/ of the APK (replace libc++_shared.so).
+      #  - carrier-playbook-only          : needs libplaybook.so
+      #  - carrier-displayfx-and-playbook : needs libdisplayfx.so AND libplaybook.so (put libdisplayfx.so from the displayfx build next to it)
+      - name: Make the drop-in carriers
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          sudo apt-get install -y patchelf
+          LIBCXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+          ls -l "$LIBCXX"
+          mkdir -p carrier-playbook-only carrier-both
+          cp build/libplaybook.so carrier-playbook-only/libplaybook.so
+          cp "$LIBCXX" carrier-playbook-only/libc++_shared.so
+          patchelf --add-needed libplaybook.so carrier-playbook-only/libc++_shared.so
+          cp build/libplaybook.so carrier-both/libplaybook.so
+          cp "$LIBCXX" carrier-both/libc++_shared.so
+          patchelf --add-needed libdisplayfx.so carrier-both/libc++_shared.so
+          patchelf --add-needed libplaybook.so carrier-both/libc++_shared.so
+          echo "playbook-only carrier needs:"; patchelf --print-needed carrier-playbook-only/libc++_shared.so
+          echo "both carrier needs:";          patchelf --print-needed carrier-both/libc++_shared.so
+          patchelf --print-needed carrier-playbook-only/libc++_shared.so | grep -qx libplaybook.so
+          patchelf --print-needed carrier-both/libc++_shared.so | grep -qx libplaybook.so
+          patchelf --print-needed carrier-both/libc++_shared.so | grep -qx libdisplayfx.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libplaybook-arm64-v8a
+          path: build/libplaybook.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: carrier-playbook-only
+          path: carrier-playbook-only/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: carrier-displayfx-and-playbook
+          path: carrier-both/
