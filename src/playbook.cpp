@@ -69,6 +69,9 @@ static void     (*f_SetMsgs)(int)             = nullptr;   // GlobalData_SetPlay
 static int      (*f_InProgress)()             = nullptr;   // Game_IsInProgress()
 static int      (*f_IsPaused)()               = nullptr;   // Game_IsPaused() / Game_IsGamePaused()
 static void    *(*f_BallHandler)()            = nullptr;   // Cch_GetPlayerGameBallHandlerOrPassReceiver() -> AI_PLAYER* (who holds the ball / receives the pass)
+static void    *(*f_VCLocalize)()             = nullptr;   // VCLocalize() -> the localized-string table the game's UI reads from
+static const char16_t *(*f_LocGet)(void *, unsigned) = nullptr;   // VCLOCALIZE::GetString(string_crc) -> UTF-16 text, null if the key is unknown
+static unsigned (*f_ActiveId)()               = nullptr;   // CCH_GetActivePlayId(): id of the play the coaches are setting up / running
 static void     *g_refData                    = nullptr;   // gRef_Data (exported data): +0x50 = AI_TEAM* on offense, +0x58 = on defense
 
 static inline bool B(int r) { return (r & 1) != 0; }       // the game's bools only guarantee the low bit
@@ -159,11 +162,65 @@ static void *offense_team() {
   return t;
 }
 
+// ---------------------------------------------------------------- real play names
+// The game keeps every play name as a localized string keyed by Playbook_GetIdNameCRC(id), the same crc its own banner uses.
+// Returns false (caller keeps the "PLAY xxxx" label) if the key is unknown or the text is not readable.
+static bool real_name(unsigned crc, char *out, size_t cap) {
+  if (!crc || !f_VCLocalize || !f_LocGet || cap < 2) return false;
+  void *loc = f_VCLocalize();
+  if (!loc) return false;
+  const char16_t *w = f_LocGet(loc, crc);
+  if (!w || (uintptr_t)w < 0x100000) return false;
+  char16_t buf[40]; memset(buf, 0, sizeof buf);
+  if (!safe_read(w, buf, 32 * sizeof(char16_t))) {                  // string near the end of a page: read it one char at a time
+    for (int i = 0; i < 32; i++) { if (!safe_read(w + i, &buf[i], sizeof(char16_t))) return false; if (!buf[i]) break; }
+  }
+  size_t n = 0; int bad = 0;
+  for (int i = 0; i < 32 && buf[i] && n + 1 < cap; i++) {
+    char16_t c = buf[i];
+    if (c == 0xA0) c = ' ';
+    if (c < 0x20 || c > 0x7e) { c = '?'; bad++; }                   // the overlay font is ASCII only
+    out[n++] = (char)c;
+  }
+  while (n > 0 && out[n - 1] == ' ') n--;
+  out[n] = 0;
+  return n > 0 && bad * 2 < (int)n;
+}
+
+// ---------------------------------------------------------------- did the game accept the call?
+// After a call, CCH_GetActivePlayId() should become the id we sent once the coach tick has set the play up.
+static std::atomic<unsigned> v_expect(0);
+static std::atomic<long long> v_startMs(0);
+static std::atomic<int> v_stage(0);
+static char v_name[32] = "";
+static void verify_tick() {
+  static const long long AT[4] = {300, 1000, 2500, 5000};            // ms after the call
+  const unsigned want = v_expect.load();
+  if (!want) return;
+  if (!f_ActiveId) { v_expect = 0; return; }
+  const long long dt = now_ms() - v_startMs.load();
+  const int st = v_stage.load();
+  if (st >= 4 || dt < AT[st]) return;
+  const unsigned act = f_ActiveId();
+  v_stage = st + 1;
+  if (act == want) {
+    pblog("verify: ACCEPTED active=0x%x expected=0x%x (+%lldms)", act, want, dt);
+    setmsg("OFF: %s - accepted", v_name);
+    v_expect = 0;
+  } else if (st == 3) {
+    pblog("verify: NOT SET UP active=0x%x expected=0x%x (+%lldms)", act, want, dt);
+    setmsg("OFF: %s - game did not set it up", v_name);
+    v_expect = 0;
+  } else {
+    pblog("verify: active=0x%x expected=0x%x (+%lldms) ...", act, want, dt);
+  }
+}
+
 // ---------------------------------------------------------------- offense slot list
 static void rebuild_off(int side) {
   if (side < 0 || side > 1 || !f_GetPlay) return;
   OffSlot tmp[16]; memset(tmp, 0, sizeof tmp);
-  int n = 0;
+  int n = 0, named = 0;
   // Quick plays (checked against the game's QuickPlay_Setup): 1 = pick and roll, 2 = isolation, 3 = post up.
   // QUICK_PLAY 4 (id 0x35) is rejected by the game's setup and can never start, so it is not offered.
   // The 4th entry is id 0x45 = QUICK_PLAY 0, the game's default quick play (it does not need a matching ball handler).
@@ -194,13 +251,21 @@ static void rebuild_off(int side) {
       if (dup) continue;
       tmp[n].id = id;
       tmp[n].crc = f_IdCrc ? f_IdCrc(id) : 0;
-      snprintf(tmp[n].name, sizeof tmp[n].name, "PLAY %04X", tmp[n].crc & 0xffff);   // real names: see README (phase 2)
+      if (!real_name(tmp[n].crc, tmp[n].name, sizeof tmp[n].name))
+        snprintf(tmp[n].name, sizeof tmp[n].name, "PLAY %04X", tmp[n].crc & 0xffff);   // fallback when the game has no text for it
+      else named++;
       n++;
     }
   }
   pthread_mutex_lock(&g_mu);
   memcpy(g_off[side], tmp, sizeof tmp); g_offN[side] = n;
   pthread_mutex_unlock(&g_mu);
+  static bool logged[2] = {false, false};                           // once per side: show what the name lookup produced
+  if (!logged[side] && n > 4) {
+    logged[side] = true;
+    pblog("play names side=%d: %d of %d resolved (localize=%p getString=%p)", side, named, n - 4, (void *)f_VCLocalize, (void *)f_LocGet);
+    for (int k = 4; k < n; k++) pblog("  play id=0x%x crc=0x%x name=%s", tmp[k].id, tmp[k].crc, tmp[k].name);
+  }
 }
 
 // ---------------------------------------------------------------- execution (on the coach tick)
@@ -235,6 +300,8 @@ static void exec_off(int side, int row) {
   if (f_SetMsgs) f_SetMsgs(0);
   // The game starts the play itself from its coach tick and raises EVT_OffensivePlayCalled on its own, so only the call is made here.
   f_HandleOff(team, callId, pos);
+  snprintf(v_name, sizeof v_name, "%s", s.name);
+  v_stage = 0; v_startMs = now_ms(); v_expect = callId;             // verify_tick() reports whether the game accepted it
   q_off = -1;
   setmsg("OFF: %s", s.name);
   pblog("offense side=%d row=%d id=0x%x callId=0x%x pos=%d team=%p offTeam=%p", side, row, s.id, callId, pos, team, off);
@@ -260,6 +327,7 @@ static void exec_def(int side, int slot) {
 }
 
 static void pb_pump() {
+  verify_tick();
   const bool uiOpen = now_ms() - g_uiTouch.load() < 1500;
   const bool pend = q_off.load() >= 0 || q_def.load() >= 0 || g_relDef.load();
   if (!uiOpen && !pend) return;
@@ -333,7 +401,7 @@ static bool hook1(void *h, const char *name, void *repl, void **orig) {
 void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   if (g_ready) return;
   s_log = logfn;
-  pblog("playbook module v1.2");
+  pblog("playbook module v1.3");
   if (gameLib && gameLib[0]) snprintf(PB_GAME_LIB, sizeof PB_GAME_LIB, "%s", gameLib);
   void *h = dlopen(PB_GAME_LIB, RTLD_NOW | RTLD_NOLOAD);
   if (!h) { pblog("game library not loaded (%s)", PB_GAME_LIB); return; }
@@ -362,12 +430,16 @@ void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   sym(h, "_Z13Game_IsPausedv", f_IsPaused);
   if (!f_IsPaused) sym(h, "_Z18Game_IsGamePausedv", f_IsPaused);
   sym(h, "_Z42Cch_GetPlayerGameBallHandlerOrPassReceiverv", f_BallHandler);
+  sym(h, "_Z10VCLocalizev", f_VCLocalize);
+  sym(h, "_ZN10VCLOCALIZE9GetStringE10string_crc", f_LocGet);
+  sym(h, "_Z19CCH_GetActivePlayIdv", f_ActiveId);
   g_refData = dlsym(h, "gRef_Data");
 
   const bool ok = f_GetTeam && f_HandleOff && f_HandleDef && f_GetPlay;
   pblog("symbols: team=%p handleOff=%p handleDef=%p getPlay=%p ctrl=%p valid=%p press=%p", (void *)f_GetTeam, (void *)f_HandleOff,
         (void *)f_HandleDef, (void *)f_GetPlay, (void *)f_CtrlTeam, (void *)f_ValidRun, (void *)f_IsPress);
-  pblog("symbols2: ballHandler=%p refData=%p", (void *)f_BallHandler, g_refData);
+  pblog("symbols2: ballHandler=%p refData=%p localize=%p getString=%p activeId=%p", (void *)f_BallHandler, g_refData,
+        (void *)f_VCLocalize, (void *)f_LocGet, (void *)f_ActiveId);
   if (!f_BallHandler) pblog("Cch_GetPlayerGameBallHandlerOrPassReceiver missing - quick plays will not start");
   if (!ok) { pblog("required symbols missing - PLAY tab disabled"); return; }
 
