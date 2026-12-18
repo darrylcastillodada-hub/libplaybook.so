@@ -136,9 +136,12 @@ static int detect_side() {
 // position of the player with the ball, read from the team object (offsets found by studying how another mod calls
 // the same function); 0 if the pointers do not look valid
 static int ball_handler_pos(void *team) {
-  uintptr_t p1 = 0; unsigned pos = 0;
-  if (!team || !safe_read((char *)team + 96, &p1, sizeof p1) || p1 < 0x100000) return 0;
-  if (!safe_read((char *)p1 + 56, &pos, sizeof pos) || pos > 15) return 0;
+  // team + 96 -> object A; A + 56 -> object B; the position (0..4) is the int at B + 2952
+  uintptr_t p1 = 0, p2 = 0; unsigned pos = 0;
+  static int failLogs = 0;
+  if (!team || !safe_read((char *)team + 96, &p1, sizeof p1) || p1 < 0x100000) { if (failLogs++ < 3) pblog("pos: team+96 not readable"); return 0; }
+  if (!safe_read((char *)p1 + 56, &p2, sizeof p2) || p2 < 0x100000) { if (failLogs++ < 3) pblog("pos: +56 not readable"); return 0; }
+  if (!safe_read((char *)p2 + 2952, &pos, sizeof pos) || pos >= 5) { if (failLogs++ < 3) pblog("pos: value %u not a position", pos); return 0; }
   return (int)pos;
 }
 
@@ -302,6 +305,7 @@ static bool hook1(void *h, const char *name, void *repl, void **orig) {
 void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   if (g_ready) return;
   s_log = logfn;
+  pblog("playbook module v1.1");
   if (gameLib && gameLib[0]) snprintf(PB_GAME_LIB, sizeof PB_GAME_LIB, "%s", gameLib);
   void *h = dlopen(PB_GAME_LIB, RTLD_NOW | RTLD_NOLOAD);
   if (!h) { pblog("game library not loaded (%s)", PB_GAME_LIB); return; }
