@@ -1,0 +1,428 @@
+// playbook.cpp - Angkol 2k PLAY tab
+//
+// Lets the user pick an offensive play or a defensive set from a tab and makes the AI run it. Offline single-player.
+//
+// How it works (all through the game's own exported functions, resolved by name with dlsym):
+//   * Requests are queued by the UI (render thread) and executed on the game's coach tick, CCH_UpdateCoaches(float),
+//     which runs on the game's AI thread - so the game functions are never called from the wrong thread.
+//   * OFFENSE: 4 quick plays + up to 12 plays of the team's playbook. A play is called with
+//     Playbook_HandleOffensePlayCalled(team, callId, ballHandlerPosition) + EVT_OffensivePlayCalled(...), once
+//     Play_IsPlayIdValidToRun(id) says the play can start (live ball / inbound).
+//   * DEFENSE: 8 sets (man, 2-3, 3-2, 1-3-1 zone, half/full press, half/full trap). A set is called with
+//     Playbook_HandleDefensePlayCalled(team, (idx << 4) | 7) + CCH_SetupTeamDefenseNoDelay(), then locked so the AI's own
+//     picker (Def_Call{Fullcourt,Halfcourt,Transition}Set) keeps returning it until it is released.
+//
+// Everything here was written from the game's function names/signatures and call order; nothing is copied from any
+// other mod. Untested on device - check the log lines starting with "[PB]" (logcat tag 2KDisplayFX-PB).
+#include "playbook.h"
+#include "imgui.h"
+#include "And64InlineHook.hpp"
+
+#include <android/log.h>
+#include <atomic>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PBTAG "2KDisplayFX-PB"
+static char PB_GAME_LIB[320] = "libnba2k20_clean_opt.so";
+static void (*s_log)(const char *) = nullptr;
+
+static void pblog(const char *fmt, ...) {
+  char b[300];
+  va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+  char l[330]; snprintf(l, sizeof l, "[PB] %s", b);
+  if (s_log) s_log(l); else __android_log_print(ANDROID_LOG_INFO, PBTAG, "%s", l);
+}
+
+// ---------------------------------------------------------------- game functions
+static int      (*f_CtrlTeam)(int)            = nullptr;   // GlobalData_GetControllerTeam(int) -> 1 / 2 when that pad controls a team
+static int      (*f_IsLocal)(int)             = nullptr;   // PresentationUtil_IsTeamLocal(bool)
+static void    *(*f_GetTeam)(int)             = nullptr;   // AI_GetTeam(PLAYERDATA_TEAM) -> AI_TEAM*
+static unsigned (*f_PbDefSet)(int)            = nullptr;   // Playbook_GetDefenseSet(PLAYBOOK_DEFENSE) -> DEF_SET
+static void     (*f_HandleDef)(void *, unsigned) = nullptr;           // Playbook_HandleDefensePlayCalled(AI_TEAM*, id)
+static void     (*f_HandleOff)(void *, unsigned, int) = nullptr;      // Playbook_HandleOffensePlayCalled(AI_TEAM*, id, pos)
+static void     (*f_EvtOff)(void *, unsigned, int)    = nullptr;      // EVT_OffensivePlayCalled(AI_TEAM*, id, bool)
+static void     (*f_DefNoDelay)()             = nullptr;   // CCH_SetupTeamDefenseNoDelay()
+static int      (*f_CurSet)(void *)           = nullptr;   // Def_GetCurrentSet(AI_TEAM*)
+static int      (*f_IsPress)(int)             = nullptr;   // Def_IsBackcourtPressureSet(DEF_SET)
+static unsigned (*f_GetPlay)(int, int)        = nullptr;   // Playbook_GetPlay(PLAYBOOK_ID, PLAY_SLOT) -> play id
+static unsigned (*f_QpId)(int)                = nullptr;   // Playbook_GetPlayIdFromQuickPlay(QUICK_PLAY)
+static unsigned (*f_IdCrc)(unsigned)          = nullptr;   // Playbook_GetIdNameCRC(id)
+static int      (*f_TeamPb)(int)              = nullptr;   // PlaybookAssign_InGame_GetPlaybookID(PLAYERDATA_TEAM)
+static void    *(*f_PlayFromId)(unsigned)     = nullptr;   // Play_GetPlayFromId(id) -> PLAY*
+static int      (*f_IsInbounds)(const void *) = nullptr;   // Play_IsPlayInbounds(const PLAY*)
+static int      (*f_ValidRun)(unsigned)       = nullptr;   // Play_IsPlayIdValidToRun(id)
+static void     (*f_SetOffPc)(int)            = nullptr;   // GlobalData_SetOffPlaycall(AUTO_MANUAL)   1 = manual
+static void     (*f_SetDefPc)(int)            = nullptr;   // GlobalData_SetDefPlaycall(AUTO_MANUAL)
+static void     (*f_SetVision)(int)           = nullptr;   // GlobalData_SetPlayVision(SHOWTYPE)
+static void     (*f_SetVisionMode)(int)       = nullptr;   // GlobalData_SetPlayVisionDisplayMode(mode)
+static void     (*f_SetMsgs)(int)             = nullptr;   // GlobalData_SetPlaycallMessages(SHOWTYPE)
+static int      (*f_InProgress)()             = nullptr;   // Game_IsInProgress()
+static int      (*f_IsPaused)()               = nullptr;   // Game_IsPaused() / Game_IsGamePaused()
+
+static inline bool B(int r) { return (r & 1) != 0; }       // the game's bools only guarantee the low bit
+
+template <class T> static void sym(void *h, const char *name, T &out) { out = (T)dlsym(h, name); }
+
+// ---------------------------------------------------------------- safe memory read (EFAULT instead of a crash)
+static bool safe_read(const void *p, void *out, size_t n) {
+  if ((uintptr_t)p < 0x100000) return false;
+  static int pfd[2] = {-1, -1};
+  if (pfd[0] < 0 && pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0) { pfd[0] = pfd[1] = -1; return false; }
+  ssize_t w = write(pfd[1], p, n);
+  if (w != (ssize_t)n) { char junk[64]; if (w > 0) (void)!read(pfd[0], junk, sizeof junk); return false; }
+  return read(pfd[0], out, n) == (ssize_t)n;
+}
+
+// ---------------------------------------------------------------- state
+struct OffSlot { unsigned id; unsigned crc; char name[32]; };
+static OffSlot g_off[2][16];
+static int g_offN[2] = {0, 0};
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;     // guards g_off / g_offN / g_msg
+static char g_msg[96] = "";
+
+static const char *DEFNAME[8] = {"MAN-TO-MAN", "2-3 ZONE", "3-2 ZONE", "1-3-1 ZONE", "HALF PRESS", "FULL PRESS", "HALF TRAP", "FULL TRAP"};
+static const int   SLOT2IDX[8] = {0, 1, 2, 3, 4, 6, 5, 7};   // slot -> PLAYBOOK_DEFENSE index
+static unsigned    g_defSet[8] = {1, 2, 4, 6, 0xb, 0xd, 0xe, 0x10};   // slot -> DEF_SET (refreshed from the game at init)
+static const unsigned QP_DEFAULT[4] = {0x05, 0x15, 0x25, 0x35};
+
+static std::atomic<int> q_off(-1), q_def(-1), q_side(-1);    // queued row / slot / side (-1 = none)
+static std::atomic<unsigned long long> q_offExp(0), q_defExp(0);
+static std::atomic<unsigned long long> g_tick(0);
+static std::atomic<void *> g_lockTeam(nullptr);
+static std::atomic<int> g_lockSet(0), g_lockSlot(-1);
+static std::atomic<unsigned long long> g_lockUntil(0);
+static std::atomic<bool> g_relDef(false), g_forceBuild(false);
+static std::atomic<long long> g_uiTouch(0);                  // last time the tab was drawn (ms)
+static std::atomic<int> g_curSide(-1);                       // side detected by the last pump
+static std::atomic<int> g_sideSel(0);                        // 0 auto, 1 = side 0, 2 = side 1
+static bool g_ready = false;
+
+static long long now_ms() { timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
+static void setmsg(const char *fmt, ...) {
+  char b[96];
+  va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+  pthread_mutex_lock(&g_mu); snprintf(g_msg, sizeof g_msg, "%s", b); pthread_mutex_unlock(&g_mu);
+}
+
+// ---------------------------------------------------------------- which side does the user control?
+// 0 / 1 = the team index the user controls, -1 = unknown. GetControllerTeam(pad) returns 1 or 2 for the controlled team.
+static int detect_side() {
+  int sel = g_sideSel.load();
+  if (sel == 1) return 0;
+  if (sel == 2) return 1;
+  if (f_CtrlTeam) {
+    for (int pad = 0; pad < 10; pad++) {
+      int t = f_CtrlTeam(pad);
+      if (t == 1) return 0;
+      if (t == 2) return 1;
+    }
+  }
+  if (f_IsLocal) {
+    bool l1 = B(f_IsLocal(1)), l0 = B(f_IsLocal(0));
+    if (l1 && !l0) return 0;
+    if (!l1 && l0) return 1;
+  }
+  return -1;
+}
+
+// position of the player with the ball, read from the team object (offsets found by studying how another mod calls
+// the same function); 0 if the pointers do not look valid
+static int ball_handler_pos(void *team) {
+  uintptr_t p1 = 0; unsigned pos = 0;
+  if (!team || !safe_read((char *)team + 96, &p1, sizeof p1) || p1 < 0x100000) return 0;
+  if (!safe_read((char *)p1 + 56, &pos, sizeof pos) || pos > 15) return 0;
+  return (int)pos;
+}
+
+// ---------------------------------------------------------------- offense slot list
+static void rebuild_off(int side) {
+  if (side < 0 || side > 1 || !f_GetPlay) return;
+  OffSlot tmp[16]; memset(tmp, 0, sizeof tmp);
+  int n = 0;
+  for (int q = 0; q < 4; q++) {                                     // 4 quick plays
+    unsigned id = f_QpId ? f_QpId(q + 1) : 0;
+    if (!id) id = QP_DEFAULT[q];
+    tmp[n].id = id;
+    tmp[n].crc = f_IdCrc ? f_IdCrc(id) : 0;
+    snprintf(tmp[n].name, sizeof tmp[n].name, "QUICK PLAY %d", q + 1);
+    n++;
+  }
+  int teamPb = f_TeamPb ? f_TeamPb(side) : 0;
+  int pbs[2] = {teamPb > 0 ? teamPb : 0x21, 5};                     // the team's playbook, then the general one
+  for (int b = 0; b < 2 && n < 16; b++) {
+    for (int s = 0; s < 63 && n < 16; s++) {
+      unsigned id = f_GetPlay(pbs[b], s);
+      if (!id) continue;
+      unsigned low = id & 0xf;
+      if (low < 1 || low > 4) continue;                             // only the normal half-court play types
+      if (f_PlayFromId && f_IsInbounds) {                           // skip inbound plays
+        void *pl = f_PlayFromId(id);
+        if (pl && (uintptr_t)pl >= 0x100000 && B(f_IsInbounds(pl))) continue;
+      }
+      bool dup = false;
+      for (int k = 0; k < n; k++) if (tmp[k].id == id) { dup = true; break; }
+      if (dup) continue;
+      tmp[n].id = id;
+      tmp[n].crc = f_IdCrc ? f_IdCrc(id) : 0;
+      snprintf(tmp[n].name, sizeof tmp[n].name, "PLAY %04X", tmp[n].crc & 0xffff);   // real names: see README (phase 2)
+      n++;
+    }
+  }
+  pthread_mutex_lock(&g_mu);
+  memcpy(g_off[side], tmp, sizeof tmp); g_offN[side] = n;
+  pthread_mutex_unlock(&g_mu);
+}
+
+// ---------------------------------------------------------------- execution (on the coach tick)
+static void exec_off(int side, int row) {
+  OffSlot s;
+  pthread_mutex_lock(&g_mu);
+  if (row < 0 || row >= g_offN[side]) { pthread_mutex_unlock(&g_mu); q_off = -1; return; }
+  s = g_off[side][row];
+  pthread_mutex_unlock(&g_mu);
+  if (!s.id || !f_HandleOff) { q_off = -1; return; }
+  if (f_ValidRun && !B(f_ValidRun(s.id))) { setmsg("waiting: %s needs a live ball / inbound", s.name); return; }
+  void *team = f_GetTeam ? f_GetTeam(side) : nullptr;
+  if (!team) { setmsg("no team object for side %d", side); q_off = -1; return; }
+  int pos = ball_handler_pos(team);
+  unsigned callId = s.id;
+  if ((s.id & 0xf) == 5) {                                          // quick-play style ids carry the ball handler's position
+    callId = (s.id & 0x000FFFF5u) | ((unsigned)pos << 20);
+    callId += (pos == 4) ? 0x1800000u : 0x2000000u;
+  }
+  if (f_SetOffPc) f_SetOffPc(1);                                    // manual play calling, no on-screen spam
+  if (f_SetVision) f_SetVision(0);
+  if (f_SetVisionMode) f_SetVisionMode(1);
+  if (f_SetMsgs) f_SetMsgs(0);
+  f_HandleOff(team, callId, pos);
+  if (f_EvtOff) f_EvtOff(team, callId, 0);
+  q_off = -1;
+  setmsg("OFF: %s", s.name);
+  pblog("offense side=%d row=%d id=0x%x callId=0x%x pos=%d team=%p", side, row, s.id, callId, pos, team);
+}
+
+static void exec_def(int side, int slot) {
+  if (slot < 0 || slot > 7 || !f_HandleDef) { q_def = -1; return; }
+  void *team = f_GetTeam ? f_GetTeam(side) : nullptr;
+  if (!team) { setmsg("no team object for side %d", side); q_def = -1; return; }
+  const int idx = SLOT2IDX[slot];
+  if (f_SetDefPc) f_SetDefPc(1);
+  if (f_SetVision) f_SetVision(0);
+  if (f_SetVisionMode) f_SetVisionMode(1);
+  if (f_SetMsgs) f_SetMsgs(0);
+  f_HandleDef(team, 7u | ((unsigned)idx << 4));
+  if (f_DefNoDelay) f_DefNoDelay();
+  int post = f_CurSet ? f_CurSet(team) : -1;
+  g_lockTeam = team; g_lockSlot = slot; g_lockSet = (int)g_defSet[slot];
+  g_lockUntil = g_tick.load() + 21600ull;                           // ~ a few minutes of game ticks, or until released
+  q_def = -1;
+  setmsg("DEF: %s", DEFNAME[slot]);
+  pblog("defense side=%d slot=%d (%s) idx=%d reqSet=0x%x postSet=0x%x team=%p", side, slot, DEFNAME[slot], idx, g_defSet[slot], post, team);
+}
+
+static void pb_pump() {
+  const bool uiOpen = now_ms() - g_uiTouch.load() < 1500;
+  const bool pend = q_off.load() >= 0 || q_def.load() >= 0 || g_relDef.load();
+  if (!uiOpen && !pend) return;
+  const unsigned long long now = g_tick.load();
+  const int side = detect_side();
+  g_curSide = side;
+  if (g_relDef.exchange(false)) {                                   // "release": give the AI its own defense back
+    g_lockSet = 0; g_lockTeam = nullptr; g_lockSlot = -1;
+    if (f_SetDefPc) f_SetDefPc(0);
+    setmsg("defense released (auto)");
+  }
+  static unsigned long long lastBuild = 0;
+  if (uiOpen && side >= 0 && (g_forceBuild.exchange(false) || now - lastBuild >= 120 || g_offN[side] == 0)) {
+    rebuild_off(side); lastBuild = now;
+  }
+  const bool live = (!f_InProgress || B(f_InProgress())) && (!f_IsPaused || !B(f_IsPaused()));
+  int qo = q_off.load();
+  if (qo >= 0) {
+    if (now > q_offExp.load()) { q_off = -1; setmsg("offense call expired"); }
+    else if (live && side >= 0 && q_side.load() == side) exec_off(side, qo);
+  }
+  int qd = q_def.load();
+  if (qd >= 0) {
+    if (now > q_defExp.load()) { q_def = -1; setmsg("defense call expired"); }
+    else if (live && side >= 0 && q_side.load() == side) exec_def(side, qd);
+  }
+}
+
+// ---------------------------------------------------------------- hooks
+static void (*orig_cch)(float) = nullptr;
+static int (*orig_defFull)(void *) = nullptr;
+static int (*orig_defHalf)(void *) = nullptr;
+static int (*orig_defTrans)(void *) = nullptr;
+
+static void hk_cch(float dt) {
+  g_tick.fetch_add(1);
+  pb_pump();
+  if (orig_cch) orig_cch(dt);
+}
+
+// the AI's own "which defensive set now?" pickers: while a set is locked for this team, return it
+// (press/trap sets belong to the full-court picker, everything else to the half-court / transition ones)
+static bool locked_for(void *team, int &set) {
+  set = g_lockSet.load();
+  return team && set != 0 && team == g_lockTeam.load() && g_tick.load() <= g_lockUntil.load();
+}
+static int hk_defFull(void *team) {
+  int set;
+  if (locked_for(team, set) && f_IsPress && B(f_IsPress(set))) return set;
+  return orig_defFull ? orig_defFull(team) : 0;
+}
+static int hk_defHalf(void *team) {
+  int set;
+  if (locked_for(team, set) && !(f_IsPress && B(f_IsPress(set)))) return set;
+  return orig_defHalf ? orig_defHalf(team) : 0;
+}
+static int hk_defTrans(void *team) {
+  int set;
+  if (locked_for(team, set) && !(f_IsPress && B(f_IsPress(set)))) return set;
+  return orig_defTrans ? orig_defTrans(team) : 0;
+}
+
+static bool hook1(void *h, const char *name, void *repl, void **orig) {
+  void *p = dlsym(h, name);
+  if (!p) { pblog("hook %s: symbol not found", name); return false; }
+  A64HookFunction(p, repl, orig);
+  pblog("hook %s: ok", name);
+  return true;
+}
+
+void pb_init(const char *gameLib, void (*logfn)(const char *)) {
+  if (g_ready) return;
+  s_log = logfn;
+  if (gameLib && gameLib[0]) snprintf(PB_GAME_LIB, sizeof PB_GAME_LIB, "%s", gameLib);
+  void *h = dlopen(PB_GAME_LIB, RTLD_NOW | RTLD_NOLOAD);
+  if (!h) { pblog("game library not loaded (%s)", PB_GAME_LIB); return; }
+  sym(h, "_Z28GlobalData_GetControllerTeami", f_CtrlTeam);
+  sym(h, "_Z28PresentationUtil_IsTeamLocal5_bool", f_IsLocal);
+  sym(h, "_Z10AI_GetTeam15PLAYERDATA_TEAM", f_GetTeam);
+  sym(h, "_Z22Playbook_GetDefenseSet16PLAYBOOK_DEFENSE", f_PbDefSet);
+  sym(h, "_Z32Playbook_HandleDefensePlayCalledP7AI_TEAMj", f_HandleDef);
+  sym(h, "_Z32Playbook_HandleOffensePlayCalledP7AI_TEAMj18AI_PLAYER_POSITION", f_HandleOff);
+  sym(h, "_Z23EVT_OffensivePlayCalledP7AI_TEAMj5_bool", f_EvtOff);
+  sym(h, "_Z27CCH_SetupTeamDefenseNoDelayv", f_DefNoDelay);
+  sym(h, "_Z17Def_GetCurrentSetP7AI_TEAM", f_CurSet);
+  sym(h, "_Z26Def_IsBackcourtPressureSet7DEF_SET", f_IsPress);
+  sym(h, "_Z16Playbook_GetPlay11PLAYBOOK_ID9PLAY_SLOT", f_GetPlay);
+  sym(h, "_Z31Playbook_GetPlayIdFromQuickPlay10QUICK_PLAY", f_QpId);
+  sym(h, "_Z21Playbook_GetIdNameCRCj", f_IdCrc);
+  sym(h, "_Z35PlaybookAssign_InGame_GetPlaybookID15PLAYERDATA_TEAM", f_TeamPb);
+  sym(h, "_Z18Play_GetPlayFromIdj", f_PlayFromId);
+  sym(h, "_Z19Play_IsPlayInboundsPK4PLAY", f_IsInbounds);
+  sym(h, "_Z23Play_IsPlayIdValidToRunj", f_ValidRun);
+  sym(h, "_Z25GlobalData_SetOffPlaycall30GLOBALDATA_SETTING_AUTO_MANUAL", f_SetOffPc);
+  sym(h, "_Z25GlobalData_SetDefPlaycall30GLOBALDATA_SETTING_AUTO_MANUAL", f_SetDefPc);
+  sym(h, "_Z24GlobalData_SetPlayVision19GLOBALDATA_SHOWTYPE", f_SetVision);
+  sym(h, "_Z35GlobalData_SetPlayVisionDisplayMode34GLOBALDATA_PLAYVISION_DISPLAY_MODE", f_SetVisionMode);
+  sym(h, "_Z30GlobalData_SetPlaycallMessages19GLOBALDATA_SHOWTYPE", f_SetMsgs);
+  sym(h, "_Z17Game_IsInProgressv", f_InProgress);
+  sym(h, "_Z13Game_IsPausedv", f_IsPaused);
+  if (!f_IsPaused) sym(h, "_Z18Game_IsGamePausedv", f_IsPaused);
+
+  const bool ok = f_GetTeam && f_HandleOff && f_HandleDef && f_GetPlay;
+  pblog("symbols: team=%p handleOff=%p handleDef=%p getPlay=%p ctrl=%p valid=%p press=%p", (void *)f_GetTeam, (void *)f_HandleOff,
+        (void *)f_HandleDef, (void *)f_GetPlay, (void *)f_CtrlTeam, (void *)f_ValidRun, (void *)f_IsPress);
+  if (!ok) { pblog("required symbols missing - PLAY tab disabled"); return; }
+
+  if (f_PbDefSet) {                                                 // real DEF_SET values for this game build
+    for (int s = 0; s < 8; s++) { unsigned v = f_PbDefSet(SLOT2IDX[s]); if (v) g_defSet[s] = v; }
+  }
+  pblog("def sets: %x %x %x %x %x %x %x %x", g_defSet[0], g_defSet[1], g_defSet[2], g_defSet[3], g_defSet[4], g_defSet[5], g_defSet[6], g_defSet[7]);
+
+  hook1(h, "_Z20Def_CallFullcourtSetP7AI_TEAM", (void *)hk_defFull, (void **)&orig_defFull);
+  hook1(h, "_Z20Def_CallHalfcourtSetP7AI_TEAM", (void *)hk_defHalf, (void **)&orig_defHalf);
+  hook1(h, "_Z21Def_CallTransitionSetP7AI_TEAM", (void *)hk_defTrans, (void **)&orig_defTrans);
+  if (!hook1(h, "_Z17CCH_UpdateCoachesf", (void *)hk_cch, (void **)&orig_cch)) { pblog("coach tick not hooked - PLAY tab disabled"); return; }
+  g_ready = true;
+}
+
+// ---------------------------------------------------------------- small public helpers
+void pb_release_def() { g_relDef = true; }
+const char *pb_msg() {
+  static char buf[96];
+  pthread_mutex_lock(&g_mu); snprintf(buf, sizeof buf, "%s", g_msg); pthread_mutex_unlock(&g_mu);
+  return buf;
+}
+
+// ---------------------------------------------------------------- UI
+void pb_ui(float aw, bool &dirty) {
+  (void)dirty;
+  g_uiTouch = now_ms();
+  const float sp = ImGui::GetStyle().ItemSpacing.x;
+  const ImVec4 ACC(0.98f, 0.46f, 0.12f, 1.f), GRN(0.14f, 0.55f, 0.28f, 1.f);
+  if (!g_ready) {
+    ImGui::TextWrapped("PLAY is not available: the game's play-call functions or hooks could not be set up (see the log, lines starting with [PB]).");
+    return;
+  }
+  static int mode = 0, page = 0;                                    // 0 offense, 1 defense
+  const int side = g_curSide.load();
+
+  { // row 1: mode + team selector
+    const float bw = (aw - 2.f * sp) / 3.f;
+    for (int m = 0; m < 2; m++) {
+      if (m) ImGui::SameLine();
+      const bool on = mode == m;
+      if (on) ImGui::PushStyleColor(ImGuiCol_Button, ACC);
+      if (ImGui::Button(m ? "DEFENSE##pbm1" : "OFFENSE##pbm0", ImVec2(bw, 0.f))) { mode = m; page = 0; }
+      if (on) ImGui::PopStyleColor();
+    }
+    ImGui::SameLine();
+    const char *tl[3] = {"Team: Auto##pbt", "Team: Home##pbt", "Team: Away##pbt"};
+    if (ImGui::Button(tl[g_sideSel.load()], ImVec2(bw, 0.f))) { g_sideSel = (g_sideSel.load() + 1) % 3; g_forceBuild = true; }
+  }
+
+  // rows 2-5: up to 8 entries per page, 2 columns
+  OffSlot snap[16]; int n = 0;
+  if (mode == 0) {
+    pthread_mutex_lock(&g_mu);
+    if (side >= 0) { n = g_offN[side]; memcpy(snap, g_off[side], sizeof snap); }
+    pthread_mutex_unlock(&g_mu);
+  } else n = 8;
+  const int pages = n > 0 ? (n + 7) / 8 : 1;
+  if (page >= pages) page = 0;
+  const float cw = (aw - sp) / 2.f;
+  const int qo = q_off.load(), qd = q_def.load(), act = g_lockSlot.load();
+  for (int i = 0; i < 8; i++) {
+    const int k = page * 8 + i;
+    if (i & 1) ImGui::SameLine();
+    if (k >= n) { ImGui::Dummy(ImVec2(cw, ImGui::GetFrameHeight())); continue; }
+    const char *nm = mode == 0 ? snap[k].name : DEFNAME[k];
+    char lb[48]; snprintf(lb, sizeof lb, "%s##pb%d_%d", nm, mode, k);
+    const bool queued = mode == 0 ? qo == k : qd == k;
+    const bool active = mode == 1 && act == k && g_lockSet.load() != 0;
+    if (queued) ImGui::PushStyleColor(ImGuiCol_Button, ACC);
+    else if (active) ImGui::PushStyleColor(ImGuiCol_Button, GRN);
+    if (ImGui::Button(lb, ImVec2(cw, 0.f))) {
+      if (side < 0) setmsg("no controlled team found - try Team: Home / Away");
+      else {
+        q_side = side;
+        if (mode == 0) { q_offExp = g_tick.load() + 1800ull; q_off = k; setmsg("NEXT: %s", nm); }
+        else           { q_defExp = g_tick.load() + 3600ull; q_def = k; setmsg("NEXT: %s", nm); }
+      }
+    }
+    if (queued || active) ImGui::PopStyleColor();
+  }
+
+  { // row 6: page navigation (Release lives in the bottom bar)
+    const float bw = (aw - 2.f * sp) / 3.f;
+    if (ImGui::Button("<##pbp", ImVec2(bw, 0.f))) page = page > 0 ? page - 1 : pages - 1;
+    ImGui::SameLine();
+    char pl[24]; snprintf(pl, sizeof pl, "%d / %d##pbpg", page + 1, pages);
+    ImGui::Button(pl, ImVec2(bw, 0.f));
+    ImGui::SameLine();
+    if (ImGui::Button(">##pbn", ImVec2(bw, 0.f))) page = (page + 1) % pages;
+  }
+  ImGui::TextDisabled("side %d  tap a play; it runs on the next live ball", side);
+}
