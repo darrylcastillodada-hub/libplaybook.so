@@ -1,16 +1,18 @@
-# playbook - standalone PLAY overlay (libplaybook.so) v1.7
+# playbook - standalone PLAY overlay (libplaybook.so) v1.8
 
 Call the game's own offensive plays and defensive sets from a slim bar. Offline single-player only.
 It is a separate library: it does not need libdisplayfx and does not change it.
 
 ## Using it
-- **Open / close the bar: double tap on the RIGHT side of the screen**, in the free band above the shoot / pass / defense buttons
-  (right 60-94% of the width, 15-38% of the height). The buttons live lower, so double-tapping a controller never opens the bar;
-  a touch on anything outside the zone between the two taps also cancels the pair.
+- **Open / close the bar: double tap anywhere on the RIGHT side of the screen** (right half, 50-100% of the width, 6-100% of the height)
+  except the controller spots: the shoot / pass / defense button cluster (x 60-100%, y 40-100%) and the pause / menu corner (x 86-100%, y 0-16%).
+  Double-tapping a controller never opens the bar; a touch on a blocked spot between the two taps also cancels the pair.
   It follows each finger by its id, so a double tap with the right thumb works while the left thumb holds the movement stick.
   The touches are not swallowed: the game still gets them. For the first 12 seconds a faint box shows where the zone is.
-- Different button layout? Put a line `zone=x0,y0,x1,y1` (fractions of the screen from the top left, e.g. `zone=0.60,0.15,0.94,0.38`) in
-  `Android/data/<package>/files/2kplaybook.cfg`. The log shows the zone in use (`gesture zone: ...`).
+- Different button layout? In `Android/data/<package>/files/2kplaybook.cfg` put a line `zone=x0,y0,x1,y1` (fractions of the screen from the top left,
+  e.g. `zone=0.50,0.06,1.00,1.00`) and one `block=x0,y0,x1,y1` line per controller spot (up to 8, e.g. `block=0.60,0.40,1.00,1.00`).
+  `block=` lines in the file replace the built-in blocked spots. The log shows what is in use (`gesture zone: ...`, `gesture block ...`).
+  For the first 12 seconds a faint box shows the zone and the blocked spots in red.
 - While one finger holds the stick, the bar itself only takes taps once that finger is lifted (the game needs to see the stick finger's touches).
 - The bar: `[grip] [OFFENSE | DEFENSE] [four chips, drag left / right for more] [TEAM: AUTO/HOME/AWAY] [X]`.
   Drag the grip on the left to move the bar. Picking an entry (or X) closes the bar again.
@@ -55,6 +57,7 @@ Put the files in `lib/arm64-v8a/` of the APK, then re-sign and install.
 If the bar says `PLAY not available - see the log`, the `[PB]` lines say which game function is missing.
 
 ## Changes
+- **v1.8**: the double-tap zone is now the whole right half minus the controller spots (`block=` rectangles); hint box shows the blocked spots in red.
 - **v1.7**: the double-tap zone moved to the right side, above the buttons (the old left zone is gone); the detector follows each finger, so it works with the
   other thumb on the stick; optional `zone=` line in `2kplaybook.cfg`.
 - **v1.6**: the double-tap zone moved from the top centre to the left side next to the stick; lighter background work (side lookup, list rebuild,
