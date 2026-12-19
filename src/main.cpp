@@ -4,7 +4,7 @@
 //   * finds the game library by looking for the game's own play-call functions,
 //   * patches the game library's import slots (GOT) for eglSwapBuffers and AInputQueue_getEvent - the same slots other
 //     mods patch, so the hooks chain instead of fighting (no inline hook on libEGL, which the mod menu also uses),
-//   * draws a small ImGui panel ([PB] [PLAY], tap PLAY to open) and feeds it touches,
+//   * draws a one-line play bar (opened / closed with a double tap on the LEFT side of the screen, next to the stick) and feeds it touches,
 //   * hands the real work to playbook.cpp (queued plays/defensive sets run on the game's coach tick).
 //
 // Log: Android/data/<package>/files/2kplaybook.log (and logcat, tag 2KPlaybook). Lines from the play-call part start with [PB].
@@ -26,6 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <atomic>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -114,7 +115,7 @@ static bool jni_display_size(int &W, int &H) {
 }
 
 // ---------------------------------------------------------------- how the bar is opened
-// The bar opens / closes with a double tap in the top centre of the screen (see gesture.h for the exact zone). Set this to 1 to
+// The bar opens / closes with a double tap on the left side of the screen, next to the movement stick (see gesture.h for the exact zone). Set this to 1 to
 // ALSO keep a small PLAYS button on screen while the bar is closed.
 #ifndef PB_SHOW_BUTTON
 #define PB_SHOW_BUTTON 0
@@ -208,7 +209,7 @@ static void imgui_up() {
 
 static long long ms_now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 
-// Closed: nothing on screen (a double tap in the top centre opens the bar; with PB_SHOW_BUTTON a small PLAYS button is shown too).
+// Closed: nothing on screen (a double tap on the left side opens the bar; with PB_SHOW_BUTTON a small PLAYS button is shown too).
 // Open: a slim one-line bar (see pb_bar) that shows four plays at a time and scrolls sideways; choosing a play hides it again.
 // The newest status line floats under the bar for a few seconds after something happens.
 static void draw_ui(int W, int H) {
@@ -247,7 +248,7 @@ static void draw_ui(int W, int H) {
       const ImVec2 a(g_dt.zx0 * W, g_dt.zy0 * H), b(g_dt.zx1 * W, g_dt.zy1 * H);
       fg->AddRectFilled(a, b, IM_COL32(255, 255, 255, 14), 12.f * sc);
       fg->AddRect(a, b, IM_COL32(255, 255, 255, 80), 12.f * sc, 0, 1.2f * sc);
-      const char *t = "Double-tap here for the playbook";
+      const char *t = "Double-tap here for the playbook";   // the zone is drawn on the left side (gesture.h)
       const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize() * 0.95f, FLT_MAX, 0.f, t);
       drawPill(t, (a.x + b.x) * 0.5f - ts.x * 0.5f - 8.f * sc, (a.y + b.y) * 0.5f - ts.y * 0.5f);
     } else if (toast) {
@@ -416,16 +417,23 @@ static int collect_cb(struct dl_phdr_info *info, size_t, void *data) {
   return 0;
 }
 // the game library = the loaded library that exports the game's own play-call function (works for any repack / file name)
+static bool is_system_path(const std::string &n) {          // the game lib is never a system / vendor lib
+  static const char *P[] = {"/system/", "/system_ext/", "/apex/", "/vendor/", "/product/", "/odm/", "/linkerconfig/", "[vdso]"};
+  for (const char *p : P) if (n.compare(0, strlen(p), p) == 0) return true;
+  return n.find('/') == std::string::npos;                  // bare names are system libs the loader preloaded
+}
 static std::string find_game_lib() {
+  static std::set<std::string> asked;                       // v1.6: every lib is asked once; a loaded lib's exports never change
   std::vector<std::string> names;
   dl_iterate_phdr(collect_cb, &names);                      // collect first, dlopen outside the loader's iteration
   for (const std::string &n : names) {
-    if (n.find("libplaybook") != std::string::npos) continue;
+    if (n.find("libplaybook") != std::string::npos || is_system_path(n) || asked.count(n)) continue;
     void *h = dlopen(n.c_str(), RTLD_NOW | RTLD_NOLOAD);
-    if (!h) continue;
+    if (!h) continue;                                       // not ready yet: asked again next round
     const bool ok = dlsym(h, "_Z27CCH_SetupTeamDefenseNoDelayv") != nullptr;
     dlclose(h);
     if (ok) return n;
+    asked.insert(n);
   }
   return "";
 }
@@ -458,7 +466,7 @@ static void *installer(void *) {
 }
 
 __attribute__((constructor)) static void playbook_init() {
-  logf_("libplaybook loaded");
+  logf_("libplaybook v1.6 loaded");
   pthread_t th;
   pthread_create(&th, nullptr, installer, nullptr);
   pthread_detach(th);
