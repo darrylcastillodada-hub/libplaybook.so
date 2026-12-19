@@ -6,9 +6,10 @@
 // Resolves the game's play-call functions by symbol and hooks the coach tick + the AI defense-set pickers.
 void pb_init(const char *gameLib, void (*logfn)(const char *));
 
-// ImGui body of the play list window: OFFENSE / DEFENSE tabs and a scrollable list.
-// aw = available width, listH = height of the scrolling list. Sets closeMenu = true when the user picked an entry.
-void pb_ui(float aw, float listH, bool &closeMenu);
+// Draws the one-line play bar into the current window (borderless, no background, size w x h; sc = UI scale).
+// Shows four plays at a time; the rest scroll left/right with a finger. OFFENSE and DEFENSE are separate tabs.
+// closeMenu is set when the user picked an entry or pressed X. dragDX/dragDY = how far the grip was dragged this frame.
+void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &dragDY);
 
 // Call every frame while the list is closed, so the play list keeps loading in the background.
 void pb_touch();
