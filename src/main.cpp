@@ -14,6 +14,7 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <float.h>
+#include <math.h>
 #include <jni.h>
 #include <link.h>
 #include <pthread.h>
@@ -191,14 +192,33 @@ static void imgui_up() {
   g_imguiUp = true;
 }
 
+static long long ms_now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+
+// Closed: one small PLAYS button (hold + drag moves it, a tap opens the list). After a pick the last status line shows next to it
+// for a few seconds. Open: header, OFFENSE / DEFENSE tabs and a scrollable list; choosing an entry hides the window again.
 static void draw_ui(int W, int H) {
   ImGuiIO &io = ImGui::GetIO();
+  const ImGuiStyle &sty = ImGui::GetStyle();
+  const float sp = sty.ItemSpacing.x;
+
+  // status toast (closed state only): shows the newest message for a few seconds
+  static char lastMsg[96] = "";
+  static long long msgAt = 0;
+  const char *m = pb_msg();
+  if (strcmp(m, lastMsg) != 0) { snprintf(lastMsg, sizeof lastMsg, "%s", m); msgAt = ms_now(); }
+  const bool toast = !g_open && m[0] && ms_now() - msgAt < 6000;
+
   ImGui::SetNextWindowPos(ImVec2(g_px * W, g_py * H), ImGuiCond_Always);
-  ImGui::SetNextWindowBgAlpha(0.92f);
+  ImGui::SetNextWindowBgAlpha(g_open ? 0.94f : (toast ? 0.85f : 0.f));   // nothing but the button while idle
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, (g_open || toast) ? sty.WindowBorderSize : 0.f);
+  if (!g_open) ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(sty.WindowPadding.x * 0.35f, sty.WindowPadding.y * 0.35f));
   ImGui::Begin("##playbook", nullptr,
                ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
+  if (!g_open) ImGui::PopStyleVar();
+  ImGui::PopStyleVar();
+
   auto drag = [&]() {                                  // hold + drag the last item to move the panel
     if (ImGui::IsItemActive()) {
       g_px += io.MouseDelta.x / W; g_py += io.MouseDelta.y / H;
@@ -206,15 +226,18 @@ static void draw_ui(int W, int H) {
       g_py = g_py < 0.f ? 0.f : (g_py > 0.90f ? 0.90f : g_py);
     }
   };
-  const ImGuiStyle &sty = ImGui::GetStyle();
-  const float sp = sty.ItemSpacing.x;
+
   if (!g_open) {
-    ImGui::Button(" PB ##pbdrag");
+    pb_touch();                                        // keep the play list loading while closed
+    static float dragAcc = 0.f;                        // how far this press moved: a tap opens, a drag moves
+    const bool clicked = ImGui::Button(" PLAYS ##pbopen");
+    if (ImGui::IsItemActivated()) dragAcc = 0.f;
+    if (ImGui::IsItemActive()) dragAcc += fabsf(io.MouseDelta.x) + fabsf(io.MouseDelta.y);
     drag();
-    ImGui::SameLine();
-    if (ImGui::Button(" PLAY ##pbopen")) g_open = true;
+    if (clicked && dragAcc < 10.f * io.FontGlobalScale) g_open = true;
+    if (toast) ImGui::TextUnformatted(m);
   } else {
-    const float totalW = 0.42f * W;
+    const float totalW = 0.40f * W;
     const float aw = totalW - sty.WindowPadding.x * 2.f;
     const float fh = ImGui::GetFrameHeight();
     const float xW = fh * 1.25f;
@@ -234,10 +257,9 @@ static void draw_ui(int W, int H) {
       ImGui::SameLine(hx + aw - xW);
       if (ImGui::Button("X##pbhide", ImVec2(xW, hh))) g_open = false;
     }
-    bool dirty = false;
-    pb_ui(aw, dirty);
-    if (ImGui::Button("Release defense (back to auto)", ImVec2(aw, 0.f))) pb_release_def();
-    ImGui::TextDisabled("%s", pb_msg());
+    bool closeMenu = false;
+    pb_ui(aw, 0.50f * H, closeMenu);                   // tabs + scrolling list
+    if (closeMenu) g_open = false;
   }
   ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
   pthread_mutex_lock(&g_inmu);
