@@ -25,11 +25,13 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include <atomic>
 #include <string>
 #include <vector>
 
 #include "imgui.h"
 #include "imgui_impl_opengl3.h"
+#include "gesture.h"
 #include "playbook.h"
 
 #define TAG "2KPlaybook"
@@ -111,6 +113,15 @@ static bool jni_display_size(int &W, int &H) {
   return ok;
 }
 
+// ---------------------------------------------------------------- how the bar is opened
+// The bar opens / closes with a double tap in the top centre of the screen (see gesture.h for the exact zone). Set this to 1 to
+// ALSO keep a small PLAYS button on screen while the bar is closed.
+#ifndef PB_SHOW_BUTTON
+#define PB_SHOW_BUTTON 0
+#endif
+static std::atomic<bool> g_open(false);                 // the bar is showing (written by the input thread and the render thread)
+static DoubleTap g_dt;                                  // the double-tap detector (input thread only)
+
 // ---------------------------------------------------------------- touch input
 struct TouchEv { int kind; float x, y; bool down; };   // kind 0 = pointer position, 1 = button
 static pthread_mutex_t g_inmu = PTHREAD_MUTEX_INITIALIZER;
@@ -129,7 +140,7 @@ static bool handle_input(AInputEvent *ev) {
   const float m = 10.f;
   if (a == AMOTION_EVENT_ACTION_DOWN) {
     g_captured = g_rw > 0 && x >= g_rx - m && x <= g_rx + g_rw + m && y >= g_ry - m && y <= g_ry + g_rh + m;
-    if (g_captured) { g_evs.push_back({0, x, y, false}); g_evs.push_back({1, x, y, true}); }
+    if (g_captured) { g_evs.push_back({0, x, y, false}); g_evs.push_back({1, x, y, true}); g_dt.reset(); }
     swallow = g_captured;
   } else if (g_captured) {
     if (a == AMOTION_EVENT_ACTION_MOVE) g_evs.push_back({0, x, y, false});
@@ -142,6 +153,10 @@ static bool handle_input(AInputEvent *ev) {
     swallow = true;
   }
   pthread_mutex_unlock(&g_inmu);
+  // every touch that is not for the bar still goes to the game; it is only watched for a double tap in the gesture zone
+  if (!swallow && g_dispW > 0 && g_dispH > 0 &&
+      g_dt.feed(a, x, y, (long long)(AMotionEvent_getEventTime(ev) / 1000000ll), (float)g_dispW, (float)g_dispH))
+    g_open = !g_open;
   return swallow;
 }
 
@@ -159,8 +174,7 @@ static int32_t hk_getEvent(AInputQueue *q, AInputEvent **ev) {
 static EGLContext g_ctx = EGL_NO_CONTEXT;
 static bool g_imguiUp = false;
 static timespec g_last;
-static float g_px = 0.15f, g_py = 0.12f;           // position (fraction of the screen); drag the PLAYS button / the bar's left grip to move
-static bool g_open = false;
+static float g_px = 0.15f, g_py = 0.12f;           // bar position (fraction of the screen); drag the bar's left grip to move it
 static const ImVec4 ACC(0.98f, 0.46f, 0.12f, 1.f);
 
 static void imgui_up() {
@@ -194,9 +208,9 @@ static void imgui_up() {
 
 static long long ms_now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 
-// Closed: one small PLAYS button (hold + drag moves it, a tap opens the bar).
+// Closed: nothing on screen (a double tap in the top centre opens the bar; with PB_SHOW_BUTTON a small PLAYS button is shown too).
 // Open: a slim one-line bar (see pb_bar) that shows four plays at a time and scrolls sideways; choosing a play hides it again.
-// The newest status line floats under the button / bar for a few seconds after something happens.
+// The newest status line floats under the bar for a few seconds after something happens.
 static void draw_ui(int W, int H) {
   ImGuiIO &io = ImGui::GetIO();
   const ImGuiStyle &sty = ImGui::GetStyle();
@@ -209,6 +223,38 @@ static void draw_ui(int W, int H) {
   const bool toast = m[0] && ms_now() - msgAt < 6000;
 
   const float barW = 0.70f * W, barH = ImGui::GetFrameHeight() * 1.55f;
+  auto drawPill = [&](const char *text, float tx, float ty) {   // small dark pill with text, drawn over everything, not touchable
+    ImDrawList *fg = ImGui::GetForegroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    const float fs = ImGui::GetFontSize() * 0.95f, pad = 8.f * sc;
+    const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.f, text);
+    fg->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + ts.x + 2.f * pad, ty + ts.y + pad), IM_COL32(0, 0, 0, 170), 8.f * sc);
+    fg->AddText(font, fs, ImVec2(tx + pad, ty + pad * 0.5f), IM_COL32(255, 255, 255, 240), text);
+  };
+
+  static bool everOpened = false;
+  static long long hintUntil = 0;
+  if (g_open) everOpened = true;
+  if (!hintUntil) hintUntil = ms_now() + 12000;
+
+  if (!g_open && !PB_SHOW_BUTTON) {                    // closed: no window at all, so no touch is ever taken from the game
+    pb_touch();                                        // keep the play list loading in the background
+    pthread_mutex_lock(&g_inmu);
+    g_rw = g_rh = 0.f;
+    pthread_mutex_unlock(&g_inmu);
+    if (!everOpened && ms_now() < hintUntil) {         // first seconds only: show where the gesture works
+      ImDrawList *fg = ImGui::GetForegroundDrawList();
+      const ImVec2 a(g_dt.zx0 * W, g_dt.zy0 * H), b(g_dt.zx1 * W, g_dt.zy1 * H);
+      fg->AddRectFilled(a, b, IM_COL32(255, 255, 255, 14), 12.f * sc);
+      fg->AddRect(a, b, IM_COL32(255, 255, 255, 80), 12.f * sc, 0, 1.2f * sc);
+      const char *t = "Double-tap here for the playbook";
+      const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize() * 0.95f, FLT_MAX, 0.f, t);
+      drawPill(t, (a.x + b.x) * 0.5f - ts.x * 0.5f - 8.f * sc, (a.y + b.y) * 0.5f - ts.y * 0.5f);
+    } else if (toast) {
+      drawPill(m, g_px * W, g_py * H);
+    }
+    return;
+  }
   if (g_open) {                                        // keep the whole bar on screen
     const float maxX = 1.f - barW / W, maxY = 1.f - barH / H;
     if (g_px > maxX) g_px = maxX;
@@ -258,15 +304,7 @@ static void draw_ui(int W, int H) {
   pthread_mutex_unlock(&g_inmu);
   ImGui::End();
 
-  if (toast) {                                         // small dark pill with the last status, drawn over everything, not touchable
-    ImDrawList *fg = ImGui::GetForegroundDrawList();
-    ImFont *font = ImGui::GetFont();
-    const float fs = ImGui::GetFontSize() * 0.95f, pad = 8.f * sc;
-    const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.f, m);
-    const float tx = wp.x, ty = wp.y + ws.y + 6.f * sc;
-    fg->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + ts.x + 2.f * pad, ty + ts.y + pad), IM_COL32(0, 0, 0, 170), 8.f * sc);
-    fg->AddText(font, fs, ImVec2(tx + pad, ty + pad * 0.5f), IM_COL32(255, 255, 255, 240), m);
-  }
+  if (toast) drawPill(m, wp.x, wp.y + ws.y + 6.f * sc);
 }
 
 // ---------------------------------------------------------------- per-frame work (runs inside eglSwapBuffers)
