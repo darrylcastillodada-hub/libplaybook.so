@@ -9,8 +9,14 @@ void pb_init(const char *gameLib, void (*logfn)(const char *));
 // Size of the play panel in screen pixels for a W x H screen (v1.8: a header row and a grid of square boxes).
 void pb_panel_size(float W, float H, float &w, float &h);
 
+// Where the user's picked plays are saved (one small text file). Call before the panel is first drawn.
+void pb_set_store_path(const char *path);
+// true = picking plays is allowed any time (cfg `editany=1`); default: only while the game is paused or in a timeout.
+void pb_set_edit_any(bool on);
+
 // Draws the play panel into the current window (borderless, no background, size w x h from pb_panel_size; sc = UI scale).
-// v1.8: 4 columns x 3 rows of square boxes visible; the rest scroll up / down with a finger. OFFENSE and DEFENSE are separate tabs.
+// v1.10: the panel shows only the user's four picked offense / defense plays (one row of square boxes). EDIT (paused / timeout only)
+// shows every play as boxes, 4 columns x 3 rows, scrolling up / down, to pick the four. OFFENSE and DEFENSE are separate tabs.
 // closeMenu is set when the user picked an entry or pressed X. dragDX/dragDY = how far the grip was dragged this frame.
 void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &dragDY);
 
