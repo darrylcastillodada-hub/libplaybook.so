@@ -110,6 +110,9 @@ static std::atomic<void *> g_lockTeam(nullptr);
 static std::atomic<int> g_lockSet(0), g_lockSlot(-1);
 static std::atomic<unsigned long long> g_lockUntil(0);
 static std::atomic<bool> g_relDef(false), g_forceBuild(false);
+static std::atomic<bool> g_pausedFlag(false);                // Game_IsPaused() as seen by the last coach tick
+static std::atomic<bool> g_editAny(false);                   // cfg editany=1: picking plays is allowed any time
+static std::atomic<long long> g_lastTickMs(0);               // when the coach tick last ran (it idles while paused / in a timeout)
 static std::atomic<long long> g_uiTouch(0);                  // last time the bar OR the closed-state hook was drawn (ms)
 static std::atomic<long long> g_barTouch(0);                 // last time the OPEN bar was drawn (ms)
 static std::atomic<int> g_curSide(-1);                       // side detected by the last pump
@@ -354,7 +357,9 @@ static void pb_pump() {
     const unsigned long long every = barOpen ? 240ull : 1800ull;
     if (g_forceBuild.exchange(false) || g_offN[side] == 0 || now - lastBuild >= every) { rebuild_off(side); lastBuild = now; }
   }
-  const bool live = (!f_InProgress || B(f_InProgress())) && (!f_IsPaused || !B(f_IsPaused()));
+  const bool pausedNow = f_IsPaused && B(f_IsPaused());
+  g_pausedFlag = pausedNow;
+  const bool live = (!f_InProgress || B(f_InProgress())) && !pausedNow;
   int qo = q_off.load();
   if (qo >= 0) {
     if (now > q_offExp.load()) { q_off = -1; setmsg("offense call expired"); }
@@ -375,6 +380,7 @@ static int (*orig_defTrans)(void *) = nullptr;
 
 static void hk_cch(float dt) {
   g_tick.fetch_add(1);
+  g_lastTickMs = now_ms();
   pb_pump();
   if (orig_cch) orig_cch(dt);
 }
@@ -486,6 +492,44 @@ static inline ImU32 WH(int a) { return IM_COL32(255, 255, 255, a); }
 static inline ImU32 BK(int a) { return IM_COL32(0, 0, 0, a); }
 struct BRect { float x0, y0, x1, y1; bool in(float x, float y) const { return x >= x0 && x <= x1 && y >= y0 && y <= y1; } };
 
+// ---------------------------------------------------------------- v1.10: favourites (pick 4 offense + 4 defense plays)
+// The panel only shows the user's picks. Picking (EDIT) is allowed while the game is paused or in a timeout: the coach tick idles then,
+// so "paused flag set, or no coach tick for 0.6 s" is the gate. cfg line `editany=1` lifts the gate.
+static char  s_favOff[4][32]; static int s_nFavOff = 0; static bool s_offSet = false;      // names, in the order picked
+static int   s_favDef[4];     static int s_nFavDef = 0; static bool s_defSet = false;      // defense slots 0-7
+static char  s_favPath[320] = ""; static bool s_favLoaded = false;
+static int   s_mode = 0, s_edit = 0, s_pMode = -1, s_pEdit = -1;                           // 0 offense / 1 defense, edit on / off (+ pending changes)
+static float s_scroll[2] = {0.f, 0.f}, s_vel = 0.f;
+
+void pb_set_store_path(const char *path) { snprintf(s_favPath, sizeof s_favPath, "%s", path ? path : ""); s_favLoaded = false; }
+void pb_set_edit_any(bool on) { g_editAny = on; }
+
+static void load_fav() {
+  s_favLoaded = true; s_nFavOff = s_nFavDef = 0; s_offSet = s_defSet = false;
+  if (!s_favPath[0]) return;
+  FILE *f = fopen(s_favPath, "r"); if (!f) return;
+  char line[96];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (!strncmp(line, "off=", 4) && line[4] && s_nFavOff < 4) { snprintf(s_favOff[s_nFavOff++], 32, "%s", line + 4); s_offSet = true; }
+    else if (!strncmp(line, "def=", 4) && s_nFavDef < 4) { int v = atoi(line + 4); if (v >= 0 && v < 8) { s_favDef[s_nFavDef++] = v; s_defSet = true; } }
+  }
+  fclose(f);
+  pblog("favourites loaded: %d offense, %d defense", s_nFavOff, s_nFavDef);
+}
+static void save_fav() {
+  if (!s_favPath[0]) return;
+  FILE *f = fopen(s_favPath, "w"); if (!f) { pblog("could not write %s", s_favPath); return; }
+  if (s_offSet) for (int i = 0; i < s_nFavOff; i++) fprintf(f, "off=%s\n", s_favOff[i]);
+  if (s_defSet) for (int i = 0; i < s_nFavDef; i++) fprintf(f, "def=%d\n", s_favDef[i]);
+  fclose(f);
+}
+static bool edit_allowed() {
+  if (g_editAny.load() || g_pausedFlag.load()) return true;
+  const long long lt = g_lastTickMs.load();
+  return lt == 0 || now_ms() - lt > 600;
+}
+
 // text wrapped onto up to 4 centred lines inside a box; the font shrinks until the longest word and all lines fit
 static void box_text(ImDrawList *dl, ImFont *font, float fs, const BRect &r, float padX, ImU32 col, const char *text) {
   const float maxW = (r.x1 - r.x0) - 2.f * padX, maxH = (r.y1 - r.y0) - 2.f * padX;
@@ -518,50 +562,69 @@ static void box_text(ImDrawList *dl, ImFont *font, float fs, const BRect &r, flo
   }
 }
 
-// v1.8 layout numbers (all from the screen height): a header row, then a 4-column grid of square boxes, 3 rows visible
+// layout numbers (all from the screen height): a header row, then a 4-column grid of square boxes.
+// Play mode: ONE row with the four picks (+ a RELEASE DEFENSE strip on the defense tab). Edit mode: all plays, 3 rows visible (2 on defense).
 #define PB_COLS 4
-#define PB_ROWS 3
-static void pb_metrics(float H, float &pad, float &gap, float &header, float &box) {
-  pad = 0.012f * H; gap = 0.010f * H; header = 0.095f * H; box = 0.145f * H;
+static void pb_metrics(float H, float &pad, float &gap, float &header, float &box, float &strip) {
+  pad = 0.012f * H; gap = 0.010f * H; header = 0.095f * H; box = 0.145f * H; strip = 0.070f * H;
+}
+static void apply_pending() {
+  if (s_pMode >= 0) { s_mode = s_pMode; s_pMode = -1; s_vel = 0.f; }
+  if (s_pEdit >= 0) { s_edit = s_pEdit; s_pEdit = -1; s_vel = 0.f; s_scroll[0] = s_scroll[1] = 0.f; }
+}
+static void panel_rows(int &rows, bool &strip) {
+  if (s_edit) { rows = s_mode == 0 ? 3 : 2; strip = false; } else { rows = 1; strip = s_mode == 1; }
 }
 void pb_panel_size(float W, float H, float &w, float &h) {
   (void)W;
-  float pad, gap, header, box; pb_metrics(H, pad, gap, header, box);
+  apply_pending();
+  float pad, gap, header, box, stripH; pb_metrics(H, pad, gap, header, box, stripH);
+  int rows; bool strip; panel_rows(rows, strip);
   w = 2.f * pad + PB_COLS * box + (PB_COLS - 1) * gap;
-  h = 2.f * pad + header + gap + PB_ROWS * box + (PB_ROWS - 1) * gap;
+  h = 2.f * pad + header + gap + rows * box + (rows - 1) * gap + (strip ? gap + stripH : 0.f);
 }
 
-// Draws the panel into the current (borderless, background-less) window, whose size is w x h. sc = UI scale.
-// closeMenu: set when the user picked something or pressed X. dragDX/dragDY: how far the grip was dragged this frame.
+// Draws the panel into the current (borderless, background-less) window, whose size is w x h from pb_panel_size. sc = UI scale.
+// closeMenu: set when the user picked a play or pressed X. dragDX/dragDY: how far the grip was dragged this frame.
 void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &dragDY) {
   g_uiTouch = now_ms(); g_barTouch = g_uiTouch.load();
   dragDX = dragDY = 0.f;
+  if (!s_favLoaded) load_fav();
+  apply_pending();
   ImGuiIO &io = ImGui::GetIO();
   ImDrawList *dl = ImGui::GetWindowDrawList();
   ImFont *font = ImGui::GetFont();
   const ImVec2 o = ImGui::GetWindowPos();
   const float x0 = o.x, y0 = o.y, x1 = o.x + w, y1 = o.y + h;
   const float fs = ImGui::GetFontSize();
-  float pad, gap, headerH, box; pb_metrics(io.DisplaySize.y, pad, gap, headerH, box);
+  float pad, gap, headerH, box, stripH; pb_metrics(io.DisplaySize.y, pad, gap, headerH, box, stripH);
   const float slop = 8.f * sc, bw = 1.3f * sc * 0.6f, rr = box * 0.14f;
   const float dt = io.DeltaTime > 0.f ? io.DeltaTime : 1.f / 60.f;
+  const int mode = s_mode; const bool editing = s_edit != 0;
 
-  static int mode = 0, pendingMode = -1;                            // 0 offense, 1 defense
-  static float scrollY[2] = {0.f, 0.f};
-  static float vel = 0.f;                                           // grid momentum, px/s
   static int zone = 0, pressIdx = -1;                               // what the current press started on
   static float dragDist = 0.f;
-  if (pendingMode >= 0) { mode = pendingMode; pendingMode = -1; vel = 0.f; }
+  static long long deniedSince = 0;
 
-  // ---- layout: header row (grip | OFFENSE | DEFENSE | TEAM | X), then the grid
+  // ---- the pause / timeout gate for picking plays
+  const bool canEdit = edit_allowed();
+  if (editing) {
+    if (!canEdit) { if (!deniedSince) deniedSince = now_ms(); if (now_ms() - deniedSince > 1500) { s_pEdit = 0; deniedSince = 0; setmsg("game resumed - your picks are saved"); } }
+    else deniedSince = 0;
+  } else deniedSince = 0;
+
+  // ---- layout: header row (grip | OFFENSE | DEFENSE | TEAM | EDIT | X), then the grid, then (defense, play mode) the release strip
+  int rows; bool hasStrip; panel_rows(rows, hasStrip);
   const float hy0 = y0 + pad, hy1 = hy0 + headerH;
   const BRect grip = {x0 + pad, hy0, x0 + pad + headerH * 0.55f, hy1};
   const BRect xr   = {x1 - pad - headerH * 0.85f, hy0, x1 - pad, hy1};
-  const float midX0 = grip.x1 + gap, midX1 = xr.x0 - gap, hbW = (midX1 - midX0 - 2.f * gap) / 3.f;
+  const float midX0 = grip.x1 + gap, midX1 = xr.x0 - gap, hbW = (midX1 - midX0 - 3.f * gap) / 4.f;
   const BRect seg0 = {midX0, hy0, midX0 + hbW, hy1};
   const BRect seg1 = {seg0.x1 + gap, hy0, seg0.x1 + gap + hbW, hy1};
-  const BRect tm   = {seg1.x1 + gap, hy0, midX1, hy1};
-  const float gx0 = x0 + pad, gx1 = x1 - pad, gy0 = hy1 + gap, gy1 = y1 - pad, viewH = gy1 - gy0;
+  const BRect tm   = {seg1.x1 + gap, hy0, seg1.x1 + gap + hbW, hy1};
+  const BRect eb   = {tm.x1 + gap, hy0, midX1, hy1};
+  const float gx0 = x0 + pad, gx1 = x1 - pad, gy0 = hy1 + gap, gy1 = gy0 + rows * box + (rows - 1) * gap, viewH = gy1 - gy0;
+  const BRect strip = {gx0, gy1 + gap, gx1, gy1 + gap + stripH};
   const float cell = box + gap;
 
   // ---- data for the current tab
@@ -572,30 +635,69 @@ void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &d
     if (side >= 0) { nOff = g_offN[side]; memcpy(snap, g_off[side], sizeof(OffSlot) * (size_t)nOff); }
     pthread_mutex_unlock(&g_mu);
   }
-  const int N = mode == 0 ? nOff : (g_ready ? 9 : 0);               // defense: 8 sets + "release"
-  auto label = [&](int k) -> const char * { return mode == 0 ? snap[k].name : (k < 8 ? DEFNAME[k] : "RELEASE DEFENSE"); };
-  const int rows = (N + PB_COLS - 1) / PB_COLS;
-  const float contentH = rows > 0 ? rows * cell - gap : 0.f;
+  // effective favourites: the user's picks, or (before the first pick) the first four plays / a default four defenses
+  char fo[4][32]; int nfo = 0; int fd[4]; int nfd = 0;
+  if (s_offSet) { nfo = s_nFavOff; for (int i = 0; i < nfo; i++) snprintf(fo[i], 32, "%s", s_favOff[i]); }
+  else if (mode == 0) { nfo = nOff < 4 ? nOff : 4; for (int i = 0; i < nfo; i++) snprintf(fo[i], 32, "%s", snap[i].name); }
+  if (s_defSet) { nfd = s_nFavDef; for (int i = 0; i < nfd; i++) fd[i] = s_favDef[i]; }
+  else { static const int DD[4] = {0, 1, 4, 5}; nfd = 4; for (int i = 0; i < 4; i++) fd[i] = DD[i]; }
+
+  // the boxes: lab = text, tgt = offense row / defense slot it calls (-1 = not in this team's playbook)
+  const char *lab[PB_MAXP]; int tgt[PB_MAXP]; int N = 0;
+  if (g_ready) {
+    if (editing) {
+      if (mode == 0) { for (int k = 0; k < nOff; k++) { lab[k] = snap[k].name; tgt[k] = k; } N = nOff; }
+      else           { for (int k = 0; k < 8; k++) { lab[k] = DEFNAME[k]; tgt[k] = k; } N = 8; }
+    } else if (mode == 0) {
+      for (int i = 0; i < nfo; i++) { lab[i] = fo[i]; tgt[i] = -1; for (int k = 0; k < nOff; k++) if (!strcmp(snap[k].name, fo[i])) { tgt[i] = k; break; } }
+      N = nfo;
+    } else { for (int i = 0; i < nfd; i++) { lab[i] = DEFNAME[fd[i]]; tgt[i] = fd[i]; } N = nfd; }
+  }
+  auto favPos = [&](int k) -> int {                                  // edit mode: 0-3 = position among the picks, -1 = not picked
+    if (mode == 0) { for (int i = 0; i < nfo; i++) if (!strcmp(fo[i], snap[k].name)) return i; }
+    else           { for (int i = 0; i < nfd; i++) if (fd[i] == k) return i; }
+    return -1;
+  };
+  const int nPicked = mode == 0 ? nfo : nfd;
+  const int contentRows = (N + PB_COLS - 1) / PB_COLS;
+  const float contentH = contentRows > 0 ? contentRows * cell - gap : 0.f;
   const float maxScroll = fmaxf(0.f, contentH - viewH);
   auto cellRect = [&](int k, float scr) -> BRect {
     const float cx = gx0 + (k % PB_COLS) * cell, cy = gy0 - scr + (k / PB_COLS) * cell;
     return BRect{cx, cy, cx + box, cy + box};
   };
   auto boxAt = [&](float px, float py) -> int {
-    for (int k = 0; k < N; k++) if (cellRect(k, scrollY[mode]).in(px, py)) return k;
+    for (int k = 0; k < N; k++) if (cellRect(k, s_scroll[mode]).in(px, py)) return k;
     return -1;
   };
   const int qo = q_off.load(), qd = q_def.load(), act = g_lockSlot.load();
 
-  auto choose = [&](int k) {
-    if (mode == 1 && k == 8) { g_relDef = true; closeMenu = true; return; }
-    const char *nm = label(k);
+  auto choose = [&](int k) {                                         // play mode: call it
+    const int t = tgt[k];
+    if (t < 0) { setmsg("%s is not in this team's playbook - tap EDIT to change it", lab[k]); return; }
     if (side < 0) { setmsg("no controlled team found - try TEAM: HOME / AWAY"); return; }
     q_side = side;
-    if (mode == 0) { q_offExp = g_tick.load() + 1800ull; q_off = k; }
-    else           { q_defExp = g_tick.load() + 3600ull; q_def = k; }
-    setmsg("NEXT: %s", nm);
+    if (mode == 0) { q_offExp = g_tick.load() + 1800ull; q_off = t; }
+    else           { q_defExp = g_tick.load() + 3600ull; q_def = t; }
+    setmsg("NEXT: %s", lab[k]);
     closeMenu = true;
+  };
+  auto toggle = [&](int k) {                                         // edit mode: pick / unpick (a 5th pick replaces the oldest)
+    const int pos = favPos(k);
+    if (mode == 0) {
+      char nl[4][32]; int n = 0;
+      for (int i = 0; i < nfo; i++) if (i != pos) snprintf(nl[n++], 32, "%s", fo[i]);
+      if (pos < 0) { if (n >= 4) { for (int i = 1; i < n; i++) memcpy(nl[i - 1], nl[i], 32); n = 3; } snprintf(nl[n++], 32, "%s", snap[k].name); }
+      for (int i = 0; i < n; i++) memcpy(s_favOff[i], nl[i], 32);
+      s_nFavOff = n; s_offSet = true;
+    } else {
+      int nl[4]; int n = 0;
+      for (int i = 0; i < nfd; i++) if (i != pos) nl[n++] = fd[i];
+      if (pos < 0) { if (n >= 4) { for (int i = 1; i < n; i++) nl[i - 1] = nl[i]; n = 3; } nl[n++] = k; }
+      for (int i = 0; i < n; i++) s_favDef[i] = nl[i];
+      s_nFavDef = n; s_defSet = true;
+    }
+    save_fav();
   };
 
   // ---- touch
@@ -604,44 +706,52 @@ void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &d
     const float px = io.MouseClickedPos[0].x, py = io.MouseClickedPos[0].y;
     zone = 0; pressIdx = -1; dragDist = 0.f;
     if (xr.in(px, py)) zone = 6;
+    else if (eb.in(px, py)) zone = 8;
     else if (tm.in(px, py)) zone = 5;
     else if (seg1.in(px, py)) zone = 4;
     else if (seg0.in(px, py)) zone = 3;
     else if (grip.in(px, py)) zone = 2;
-    else if (px >= gx0 && px <= gx1 && py >= gy0 && py <= gy1) { zone = 1; vel = 0.f; pressIdx = boxAt(px, py); }
+    else if (hasStrip && strip.in(px, py)) zone = 7;
+    else if (px >= gx0 && px <= gx1 && py >= gy0 && py <= gy1) { zone = 1; s_vel = 0.f; pressIdx = boxAt(px, py); }
   }
   if (down && zone) {
     dragDist += fabsf(io.MouseDelta.x) + fabsf(io.MouseDelta.y);
     if (zone == 2) { dragDX = io.MouseDelta.x; dragDY = io.MouseDelta.y; }
-    if (zone == 1 && dragDist > slop) { scrollY[mode] -= io.MouseDelta.y; vel = vel * 0.5f + (-io.MouseDelta.y / dt) * 0.5f; }
+    if (zone == 1 && dragDist > slop && maxScroll > 0.f) { s_scroll[mode] -= io.MouseDelta.y; s_vel = s_vel * 0.5f + (-io.MouseDelta.y / dt) * 0.5f; }
   }
   if (ImGui::IsMouseReleased(0) && zone) {
     if (dragDist <= slop) {                                         // a tap
-      if (zone == 3) pendingMode = 0;
-      else if (zone == 4) pendingMode = 1;
+      if (zone == 3) s_pMode = 0;
+      else if (zone == 4) s_pMode = 1;
       else if (zone == 5) { g_sideSel = (g_sideSel.load() + 1) % 3; g_forceBuild = true; }
-      else if (zone == 6) closeMenu = true;
-      else if (zone == 1 && pressIdx >= 0) choose(pressIdx);
-      vel = 0.f;
+      else if (zone == 6) { s_pEdit = 0; closeMenu = true; }
+      else if (zone == 7) { g_relDef = true; closeMenu = true; }
+      else if (zone == 8) {
+        if (editing) s_pEdit = 0;
+        else if (canEdit) { s_pEdit = 1; pblog("edit plays: paused=%d idleMs=%lld editany=%d", (int)g_pausedFlag.load(), g_lastTickMs.load() ? now_ms() - g_lastTickMs.load() : -1ll, (int)g_editAny.load()); }
+        else setmsg("pick your plays while the game is paused or in a timeout");
+      }
+      else if (zone == 1 && pressIdx >= 0) { if (editing) toggle(pressIdx); else choose(pressIdx); }
+      s_vel = 0.f;
     } else if (zone == 1) {                                         // a flick: let it glide
-      vel = fminf(5000.f, fmaxf(-5000.f, vel));
-      if (fabsf(vel) < 200.f) vel = 0.f;
+      s_vel = fminf(5000.f, fmaxf(-5000.f, s_vel));
+      if (fabsf(s_vel) < 200.f) s_vel = 0.f;
     }
     zone = 0;
   }
   if (zone != 1) {                                                  // momentum
-    if (fabsf(vel) > 15.f) { scrollY[mode] += vel * dt; vel *= expf(-3.2f * dt); } else vel = 0.f;
+    if (fabsf(s_vel) > 15.f) { s_scroll[mode] += s_vel * dt; s_vel *= expf(-3.2f * dt); } else s_vel = 0.f;
   }
-  if (scrollY[mode] < 0.f) { scrollY[mode] = 0.f; vel = 0.f; }
-  if (scrollY[mode] > maxScroll) { scrollY[mode] = maxScroll; vel = 0.f; }
-  const float scr = scrollY[mode];
+  if (s_scroll[mode] < 0.f) { s_scroll[mode] = 0.f; s_vel = 0.f; }
+  if (s_scroll[mode] > maxScroll) { s_scroll[mode] = maxScroll; s_vel = 0.f; }
+  const float scr = s_scroll[mode];
   const bool pressedTap = down && dragDist <= slop;
 
-  // ---- background: dark rounded panel, a faint sheen on top, a thin white edge
+  // ---- background: dark rounded panel, a faint sheen on top, a thin edge (orange while picking plays)
   const float prr = 14.f * sc;
   dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), BK(226), prr);
   dl->AddRectFilledMultiColor(ImVec2(x0 + prr * 0.4f, y0 + 1.f), ImVec2(x1 - prr * 0.4f, y0 + h * 0.18f), WH(26), WH(26), WH(0), WH(0));
-  dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), WH(80), prr, 0, bw * 1.4f);
+  dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), editing ? IM_COL32(250, 117, 31, 200) : WH(80), prr, 0, bw * 1.4f);
 
   // grip (three short lines)
   for (int i = -1; i <= 1; i++) {
@@ -652,18 +762,26 @@ void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &d
   // tab switch
   for (int m = 0; m < 2; m++) {
     const BRect &r = m ? seg1 : seg0;
-    const bool on = (pendingMode >= 0 ? pendingMode : mode) == m;
+    const bool on = (s_pMode >= 0 ? s_pMode : mode) == m;
     const bool pr = pressedTap && zone == 3 + m;
     dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), on ? WH(238) : (pr ? WH(60) : WH(20)), hrr);
     if (!on) dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), WH(85), hrr, 0, bw);
-    box_text(dl, font, fs * 0.78f, r, tpad, on ? BK(255) : WH(240), m ? "DEFENSE" : "OFFENSE");
+    box_text(dl, font, fs * 0.74f, r, tpad, on ? BK(255) : WH(240), m ? "DEFENSE" : "OFFENSE");
   }
-  // team + close
+  // team, edit / done, close
   {
     static const char *TL[3] = {"TEAM AUTO", "TEAM HOME", "TEAM AWAY"};
     dl->AddRectFilled(ImVec2(tm.x0, tm.y0), ImVec2(tm.x1, tm.y1), pressedTap && zone == 5 ? WH(60) : WH(20), hrr);
     dl->AddRect(ImVec2(tm.x0, tm.y0), ImVec2(tm.x1, tm.y1), WH(85), hrr, 0, bw);
-    box_text(dl, font, fs * 0.78f, tm, tpad, WH(240), TL[g_sideSel.load()]);
+    box_text(dl, font, fs * 0.74f, tm, tpad, WH(240), TL[g_sideSel.load()]);
+
+    char el[24]; if (editing) snprintf(el, sizeof el, "DONE %d/4", nPicked); else snprintf(el, sizeof el, "EDIT");
+    const bool ebOn = editing, ebOk = editing || canEdit;
+    const ImU32 ebFill = ebOn ? IM_COL32(250, 117, 31, 235) : (pressedTap && zone == 8 ? WH(60) : (ebOk ? WH(20) : WH(8)));
+    dl->AddRectFilled(ImVec2(eb.x0, eb.y0), ImVec2(eb.x1, eb.y1), ebFill, hrr);
+    if (!ebOn) dl->AddRect(ImVec2(eb.x0, eb.y0), ImVec2(eb.x1, eb.y1), ebOk ? WH(85) : WH(40), hrr, 0, bw);
+    box_text(dl, font, fs * 0.74f, eb, tpad, ebOn ? BK(255) : (ebOk ? WH(240) : WH(95)), el);
+
     dl->AddRectFilled(ImVec2(xr.x0, xr.y0), ImVec2(xr.x1, xr.y1), pressedTap && zone == 6 ? WH(60) : WH(20), hrr);
     dl->AddRect(ImVec2(xr.x0, xr.y0), ImVec2(xr.x1, xr.y1), WH(85), hrr, 0, bw);
     const float cx = (xr.x0 + xr.x1) * 0.5f, cy = (xr.y0 + xr.y1) * 0.5f, d = (xr.y1 - xr.y0) * 0.22f;
@@ -671,23 +789,38 @@ void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &d
     dl->AddLine(ImVec2(cx - d, cy + d), ImVec2(cx + d, cy - d), WH(240), 1.8f * sc * 0.8f);
   }
 
-  // ---- the grid of square boxes (drag up / down for more)
+  // ---- the grid of square boxes
   dl->PushClipRect(ImVec2(gx0 - 1.f, gy0), ImVec2(gx1 + 1.f, gy1), true);
   if (N == 0) {
-    const char *msg = g_ready ? "Loading plays..." : "PLAY not available - see the log";
+    const char *msg = !g_ready ? "PLAY not available - see the log" : (mode == 0 && nOff == 0 ? "Loading plays..." : "Tap EDIT to pick your plays");
     const BRect r = {gx0, gy0, gx1, gy0 + box};
     box_text(dl, font, fs * 0.85f, r, tpad, WH(150), msg);
   }
   for (int k = 0; k < N; k++) {
     const BRect r = cellRect(k, scr);
     if (r.y1 < gy0 - 2.f || r.y0 > gy1 + 2.f) continue;
-    const bool queued = mode == 0 ? qo == k : (k < 8 && qd == k);
-    const bool active = mode == 1 && k < 8 && act == k && g_lockSet.load() != 0;
     const bool pr = pressedTap && zone == 1 && pressIdx == k;
-    const ImU32 fill = queued ? WH(238) : (active ? WH(70) : (pr ? WH(60) : WH(24)));
-    dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), fill, rr);
-    dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), queued ? WH(255) : (active ? WH(215) : WH(80)), rr, 0, active ? bw * 1.8f : bw);
-    box_text(dl, font, fs * 0.80f, r, 7.f * sc, queued ? BK(255) : WH(245), label(k));
+    if (editing) {
+      const int fp = favPos(k);
+      const bool picked = fp >= 0;
+      dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), picked ? WH(238) : (pr ? WH(60) : WH(24)), rr);
+      dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), picked ? IM_COL32(250, 117, 31, 255) : WH(80), rr, 0, picked ? bw * 2.2f : bw);
+      box_text(dl, font, fs * 0.80f, r, 7.f * sc, picked ? BK(255) : WH(245), lab[k]);
+      if (picked) {                                                 // numbered badge: the order of the picks
+        const float bs = box * 0.27f; const BRect br = {r.x0 + 5.f * sc, r.y0 + 5.f * sc, r.x0 + 5.f * sc + bs, r.y0 + 5.f * sc + bs};
+        dl->AddRectFilled(ImVec2(br.x0, br.y0), ImVec2(br.x1, br.y1), IM_COL32(250, 117, 31, 255), bs * 0.22f);
+        char nb[4]; snprintf(nb, sizeof nb, "%d", fp + 1);
+        box_text(dl, font, fs * 0.85f, br, 2.f * sc, BK(255), nb);
+      }
+    } else {
+      const bool queued = mode == 0 ? (tgt[k] >= 0 && qo == tgt[k]) : (tgt[k] >= 0 && qd == tgt[k]);
+      const bool active = mode == 1 && tgt[k] >= 0 && act == tgt[k] && g_lockSet.load() != 0;
+      const bool missing = tgt[k] < 0;
+      const ImU32 fill = queued ? WH(238) : (active ? WH(70) : (pr ? WH(60) : (missing ? WH(10) : WH(24))));
+      dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), fill, rr);
+      dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), queued ? WH(255) : (active ? WH(215) : (missing ? WH(45) : WH(80))), rr, 0, active ? bw * 1.8f : bw);
+      box_text(dl, font, fs * 0.80f, r, 7.f * sc, queued ? BK(255) : (missing ? WH(100) : WH(245)), lab[k]);
+    }
   }
   dl->PopClipRect();
   const float fh = 26.f * sc;                                       // fade the edges so it is clear there is more to scroll to
@@ -698,5 +831,11 @@ void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &d
     const float ty = gy0 + (viewH - th) * (scr / maxScroll);
     dl->AddRectFilled(ImVec2(tx, gy0), ImVec2(tx + 1.5f * sc, gy1), WH(30));
     dl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + 1.5f * sc, ty + th), WH(150));
+  }
+  if (hasStrip) {                                                   // defense tab, play mode: give the AI its own defense back
+    const bool pr = pressedTap && zone == 7;
+    dl->AddRectFilled(ImVec2(strip.x0, strip.y0), ImVec2(strip.x1, strip.y1), pr ? WH(60) : WH(20), hrr);
+    dl->AddRect(ImVec2(strip.x0, strip.y0), ImVec2(strip.x1, strip.y1), WH(85), hrr, 0, bw);
+    box_text(dl, font, fs * 0.74f, strip, tpad, WH(240), "RELEASE DEFENSE");
   }
 }
