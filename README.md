@@ -1,4 +1,4 @@
-# playbook - standalone PLAY overlay (libplaybook.so) v1.9
+# playbook - standalone PLAY overlay (libplaybook.so) v1.10
 
 Call the game's own offensive plays and defensive sets from a slim bar. Offline single-player only.
 It is a separate library: it does not need libdisplayfx and does not change it.
@@ -14,9 +14,17 @@ It is a separate library: it does not need libdisplayfx and does not change it.
   `block=` lines in the file replace the built-in blocked spots. The log shows what is in use (`gesture zone: ...`, `gesture block ...`).
   For the first 12 seconds a faint box shows the zone and the blocked spots in red.
 - While one finger holds the stick, the panel itself only takes taps once that finger is lifted (the game needs to see the stick finger's touches).
-- The panel (v1.9): a small header row `[grip] [OFFENSE] [DEFENSE] [TEAM] [X]` and under it a grid of **square boxes**, 4 across and 3 rows visible
-  (it sits on the right side of the screen, near the thumb). Drag the grip on the left of the header to move the panel. Drag the grid up / down for more boxes.
-  Picking a box (or X) closes the panel again. Long names wrap onto 2-3 lines inside the box.
+- The panel (v1.10): a header row `[grip] [OFFENSE] [DEFENSE] [TEAM] [EDIT] [X]` and under it **one row of four square boxes: your four picked plays**
+  (on the defense tab a `RELEASE DEFENSE` strip sits under the row). It opens on the right side, near the thumb. Drag the grip to move it.
+  Tap a box to call that play; the panel closes again. Long names wrap onto 2-3 lines inside the box.
+- **Picking your four plays**: tap `EDIT` (only while the game is **paused or in a timeout**; otherwise the button is dim and says so).
+  The panel then shows every play as square boxes (4 across, 3 rows, drag up / down for more) for the tab you are on. Tap a box to pick it
+  (orange, numbered 1-4), tap again to drop it. A 5th pick replaces the oldest one. `DONE n/4` leaves edit mode. If the game resumes
+  while you are editing, edit mode closes by itself. Picks are saved in `Android/data/<package>/files/2kplaybook.fav` and are there next time.
+  Until you pick, offense shows the four quick plays and defense shows MAN-TO-MAN, 2-3 ZONE, HALF PRESS, FULL PRESS.
+  Offense picks are remembered by play name: a pick that is not in the current team's playbook shows greyed out.
+- Edit gate: allowed when `Game_IsPaused()` is true, or the coach tick has been idle for 0.6 s (it idles in pauses and timeouts). If your timeout is not
+  detected, put a line `editany=1` in `2kplaybook.cfg` to allow picking any time. The log line `[PB] edit plays: paused=.. idleMs=..` shows what the gate saw.
 - **OFFENSE**: the first row is the 4 quick plays (pick and roll, isolation, post up, default), then the team's playbook with its real play names.
   A play starts on the next live ball / inbound. The bar reports `accepted` or `game did not set it up`.
 - **DEFENSE**: man, 2-3 / 3-2 / 1-3-1 zone, half / full press, half / full trap. The set stays until you pick another one or press `RELEASE DEFENSE`.
@@ -58,6 +66,7 @@ Put the files in `lib/arm64-v8a/` of the APK, then re-sign and install.
 If the bar says `PLAY not available - see the log`, the `[PB]` lines say which game function is missing.
 
 ## Changes
+- **v1.10**: the panel shows only your four picked offense and four picked defense plays (one row of boxes); `EDIT` (paused / timeout only) lets you pick them from the full list; picks are saved in `2kplaybook.fav`; cfg `editany=1`.
 - **v1.9**: the long one-line bar is now a compact panel: header row + grid of square boxes (4 x 3 visible, scrolls up / down) so every box is easy to reach with the thumb.
 - **v1.8**: the double-tap zone is now the whole right half minus the controller spots (`block=` rectangles); hint box shows the blocked spots in red.
 - **v1.7**: the double-tap zone moved to the right side, above the buttons (the old left zone is gone); the detector follows each finger, so it works with the
