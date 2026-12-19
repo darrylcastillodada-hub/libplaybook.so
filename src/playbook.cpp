@@ -486,25 +486,52 @@ static inline ImU32 WH(int a) { return IM_COL32(255, 255, 255, a); }
 static inline ImU32 BK(int a) { return IM_COL32(0, 0, 0, a); }
 struct BRect { float x0, y0, x1, y1; bool in(float x, float y) const { return x >= x0 && x <= x1 && y >= y0 && y <= y1; } };
 
-// text centered in a chip; shrinks a little when too long, then cuts with ".."
-static void chip_text(ImDrawList *dl, ImFont *font, float fs, const BRect &r, float padX, ImU32 col, const char *text) {
-  const float maxW = (r.x1 - r.x0) - 2.f * padX;
-  float sz = fs;
-  ImVec2 ts = font->CalcTextSizeA(sz, FLT_MAX, 0.f, text);
-  if (ts.x > maxW) { sz = fs * fmaxf(0.74f, maxW / ts.x); ts = font->CalcTextSizeA(sz, FLT_MAX, 0.f, text); }
-  char buf[48]; const char *t = text;
-  if (ts.x > maxW) {
-    for (int n = (int)strlen(text) - 1; n > 1; n--) {
-      snprintf(buf, sizeof buf, "%.*s..", n, text);
-      ts = font->CalcTextSizeA(sz, FLT_MAX, 0.f, buf);
-      if (ts.x <= maxW) break;
-    }
-    t = buf;
+// text wrapped onto up to 4 centred lines inside a box; the font shrinks until the longest word and all lines fit
+static void box_text(ImDrawList *dl, ImFont *font, float fs, const BRect &r, float padX, ImU32 col, const char *text) {
+  const float maxW = (r.x1 - r.x0) - 2.f * padX, maxH = (r.y1 - r.y0) - 2.f * padX;
+  char words[16][32]; int nw = 0;
+  for (const char *s = text; *s && nw < 16;) {
+    while (*s == ' ') s++;
+    int n = 0; while (s[n] && s[n] != ' ') n++;
+    if (!n) break;
+    n = n > 31 ? 31 : n; memcpy(words[nw], s, (size_t)n); words[nw][n] = 0; nw++; s += n;
   }
-  dl->AddText(font, sz, ImVec2(r.x0 + ((r.x1 - r.x0) - ts.x) * 0.5f, r.y0 + ((r.y1 - r.y0) - sz) * 0.5f), col, t);
+  char lines[8][128]; int nl = 0; float sz = fs;
+  for (int tries = 0; tries < 12; tries++, sz *= 0.9f) {
+    nl = 0; bool tooWide = false; lines[0][0] = 0;
+    for (int k = 0; k < nw; k++) {
+      if (font->CalcTextSizeA(sz, FLT_MAX, 0.f, words[k]).x > maxW) tooWide = true;
+      char tryl[128]; snprintf(tryl, sizeof tryl, "%s%s%s", lines[nl], lines[nl][0] ? " " : "", words[k]);
+      if (lines[nl][0] && font->CalcTextSizeA(sz, FLT_MAX, 0.f, tryl).x > maxW) {
+        if (nl >= 7) break;
+        nl++; snprintf(lines[nl], sizeof lines[nl], "%s", words[k]);
+      } else snprintf(lines[nl], sizeof lines[nl], "%s", tryl);
+    }
+    nl++;
+    if (!tooWide && nl <= 4 && nl * sz * 1.12f <= maxH) break;
+  }
+  const float lh = sz * 1.12f;
+  float yy = r.y0 + ((r.y1 - r.y0) - nl * lh) * 0.5f + (lh - sz) * 0.5f;
+  for (int l = 0; l < nl; l++, yy += lh) {
+    const ImVec2 ts = font->CalcTextSizeA(sz, FLT_MAX, 0.f, lines[l]);
+    dl->AddText(font, sz, ImVec2(r.x0 + ((r.x1 - r.x0) - ts.x) * 0.5f, yy), col, lines[l]);
+  }
 }
 
-// Draws the bar into the current (borderless, background-less) window, whose size is w x h. sc = UI scale.
+// v1.8 layout numbers (all from the screen height): a header row, then a 4-column grid of square boxes, 3 rows visible
+#define PB_COLS 4
+#define PB_ROWS 3
+static void pb_metrics(float H, float &pad, float &gap, float &header, float &box) {
+  pad = 0.012f * H; gap = 0.010f * H; header = 0.095f * H; box = 0.145f * H;
+}
+void pb_panel_size(float W, float H, float &w, float &h) {
+  (void)W;
+  float pad, gap, header, box; pb_metrics(H, pad, gap, header, box);
+  w = 2.f * pad + PB_COLS * box + (PB_COLS - 1) * gap;
+  h = 2.f * pad + header + gap + PB_ROWS * box + (PB_ROWS - 1) * gap;
+}
+
+// Draws the panel into the current (borderless, background-less) window, whose size is w x h. sc = UI scale.
 // closeMenu: set when the user picked something or pressed X. dragDX/dragDY: how far the grip was dragged this frame.
 void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &dragDY) {
   g_uiTouch = now_ms(); g_barTouch = g_uiTouch.load();
@@ -514,28 +541,28 @@ void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &d
   ImFont *font = ImGui::GetFont();
   const ImVec2 o = ImGui::GetWindowPos();
   const float x0 = o.x, y0 = o.y, x1 = o.x + w, y1 = o.y + h;
-  const float fs = ImGui::GetFontSize(), segFs = fs * 0.92f;
-  const float pad = h * 0.16f, gap = 7.f * sc, groupGap = 22.f * sc, slop = 8.f * sc;
-  const float cy0 = y0 + pad, cy1 = y1 - pad, rr = (cy1 - cy0) * 0.28f, bw = 1.3f * sc * 0.6f;
+  const float fs = ImGui::GetFontSize();
+  float pad, gap, headerH, box; pb_metrics(io.DisplaySize.y, pad, gap, headerH, box);
+  const float slop = 8.f * sc, bw = 1.3f * sc * 0.6f, rr = box * 0.14f;
   const float dt = io.DeltaTime > 0.f ? io.DeltaTime : 1.f / 60.f;
 
   static int mode = 0, pendingMode = -1;                            // 0 offense, 1 defense
-  static float scrollX[2] = {0.f, 0.f};
-  static float vel = 0.f;                                           // strip momentum, px/s
+  static float scrollY[2] = {0.f, 0.f};
+  static float vel = 0.f;                                           // grid momentum, px/s
   static int zone = 0, pressIdx = -1;                               // what the current press started on
   static float dragDist = 0.f;
   if (pendingMode >= 0) { mode = pendingMode; pendingMode = -1; vel = 0.f; }
 
-  // ---- layout
-  const BRect grip = {x0 + pad, y0, x0 + pad + h * 0.42f, y1};
-  const float segW = font->CalcTextSizeA(segFs, FLT_MAX, 0.f, "DEFENSE").x + pad * 2.4f;
-  const BRect seg0 = {grip.x1 + gap * 0.5f, cy0, grip.x1 + gap * 0.5f + segW, cy1};
-  const BRect seg1 = {seg0.x1 + gap, cy0, seg0.x1 + gap + segW, cy1};
-  const BRect xr   = {x1 - pad - (cy1 - cy0), cy0, x1 - pad, cy1};
-  const float teamW = font->CalcTextSizeA(segFs, FLT_MAX, 0.f, "TEAM: HOME").x + pad * 2.4f;
-  const BRect tm   = {xr.x0 - gap - teamW, cy0, xr.x0 - gap, cy1};
-  const float sx0 = seg1.x1 + gap * 2.f, sx1 = tm.x0 - gap * 2.f, viewW = sx1 - sx0;
-  const float chipW = (viewW - 3.f * gap) / 4.f;                    // four chips fit the strip
+  // ---- layout: header row (grip | OFFENSE | DEFENSE | TEAM | X), then the grid
+  const float hy0 = y0 + pad, hy1 = hy0 + headerH;
+  const BRect grip = {x0 + pad, hy0, x0 + pad + headerH * 0.55f, hy1};
+  const BRect xr   = {x1 - pad - headerH * 0.85f, hy0, x1 - pad, hy1};
+  const float midX0 = grip.x1 + gap, midX1 = xr.x0 - gap, hbW = (midX1 - midX0 - 2.f * gap) / 3.f;
+  const BRect seg0 = {midX0, hy0, midX0 + hbW, hy1};
+  const BRect seg1 = {seg0.x1 + gap, hy0, seg0.x1 + gap + hbW, hy1};
+  const BRect tm   = {seg1.x1 + gap, hy0, midX1, hy1};
+  const float gx0 = x0 + pad, gx1 = x1 - pad, gy0 = hy1 + gap, gy1 = y1 - pad, viewH = gy1 - gy0;
+  const float cell = box + gap;
 
   // ---- data for the current tab
   const int side = g_curSide.load();
@@ -546,14 +573,16 @@ void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &d
     pthread_mutex_unlock(&g_mu);
   }
   const int N = mode == 0 ? nOff : (g_ready ? 9 : 0);               // defense: 8 sets + "release"
-  const int firstGroupEnd = mode == 0 ? 4 : 8;                      // quick plays | playbook, sets | release
   auto label = [&](int k) -> const char * { return mode == 0 ? snap[k].name : (k < 8 ? DEFNAME[k] : "RELEASE DEFENSE"); };
-  auto posOf = [&](int k) { return k * (chipW + gap) + (k >= firstGroupEnd ? groupGap : 0.f); };
-  const float contentW = N > 0 ? posOf(N - 1) + chipW : 0.f;
-  const float maxScroll = fmaxf(0.f, contentW - viewW);
-  auto chipAt = [&](float px) -> int {
-    const float rel = px - sx0 + scrollX[mode];
-    for (int k = 0; k < N; k++) { const float a = posOf(k); if (rel >= a && rel <= a + chipW) return k; }
+  const int rows = (N + PB_COLS - 1) / PB_COLS;
+  const float contentH = rows > 0 ? rows * cell - gap : 0.f;
+  const float maxScroll = fmaxf(0.f, contentH - viewH);
+  auto cellRect = [&](int k, float scr) -> BRect {
+    const float cx = gx0 + (k % PB_COLS) * cell, cy = gy0 - scr + (k / PB_COLS) * cell;
+    return BRect{cx, cy, cx + box, cy + box};
+  };
+  auto boxAt = [&](float px, float py) -> int {
+    for (int k = 0; k < N; k++) if (cellRect(k, scrollY[mode]).in(px, py)) return k;
     return -1;
   };
   const int qo = q_off.load(), qd = q_def.load(), act = g_lockSlot.load();
@@ -579,12 +608,12 @@ void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &d
     else if (seg1.in(px, py)) zone = 4;
     else if (seg0.in(px, py)) zone = 3;
     else if (grip.in(px, py)) zone = 2;
-    else if (px >= sx0 && px <= sx1 && py >= y0 && py <= y1) { zone = 1; vel = 0.f; pressIdx = chipAt(px); }
+    else if (px >= gx0 && px <= gx1 && py >= gy0 && py <= gy1) { zone = 1; vel = 0.f; pressIdx = boxAt(px, py); }
   }
   if (down && zone) {
     dragDist += fabsf(io.MouseDelta.x) + fabsf(io.MouseDelta.y);
     if (zone == 2) { dragDX = io.MouseDelta.x; dragDY = io.MouseDelta.y; }
-    if (zone == 1 && dragDist > slop) { scrollX[mode] -= io.MouseDelta.x; vel = vel * 0.5f + (-io.MouseDelta.x / dt) * 0.5f; }
+    if (zone == 1 && dragDist > slop) { scrollY[mode] -= io.MouseDelta.y; vel = vel * 0.5f + (-io.MouseDelta.y / dt) * 0.5f; }
   }
   if (ImGui::IsMouseReleased(0) && zone) {
     if (dragDist <= slop) {                                         // a tap
@@ -601,71 +630,73 @@ void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &d
     zone = 0;
   }
   if (zone != 1) {                                                  // momentum
-    if (fabsf(vel) > 15.f) { scrollX[mode] += vel * dt; vel *= expf(-3.2f * dt); } else vel = 0.f;
+    if (fabsf(vel) > 15.f) { scrollY[mode] += vel * dt; vel *= expf(-3.2f * dt); } else vel = 0.f;
   }
-  if (scrollX[mode] < 0.f) { scrollX[mode] = 0.f; vel = 0.f; }
-  if (scrollX[mode] > maxScroll) { scrollX[mode] = maxScroll; vel = 0.f; }
-  const float scr = scrollX[mode];
+  if (scrollY[mode] < 0.f) { scrollY[mode] = 0.f; vel = 0.f; }
+  if (scrollY[mode] > maxScroll) { scrollY[mode] = maxScroll; vel = 0.f; }
+  const float scr = scrollY[mode];
   const bool pressedTap = down && dragDist <= slop;
 
-  // ---- background: left-to-right black gradient, a faint white sheen on top, a thin white edge
-  dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y1), BK(215), BK(115), BK(115), BK(215));
-  dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y0 + h * 0.5f), WH(30), WH(30), WH(0), WH(0));
-  dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), WH(70), 0.f, 0, bw);
+  // ---- background: dark rounded panel, a faint sheen on top, a thin white edge
+  const float prr = 14.f * sc;
+  dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), BK(226), prr);
+  dl->AddRectFilledMultiColor(ImVec2(x0 + prr * 0.4f, y0 + 1.f), ImVec2(x1 - prr * 0.4f, y0 + h * 0.18f), WH(26), WH(26), WH(0), WH(0));
+  dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), WH(80), prr, 0, bw * 1.4f);
 
   // grip (three short lines)
   for (int i = -1; i <= 1; i++) {
-    const float yy = (y0 + y1) * 0.5f + i * 6.f * sc * 0.5f * 1.4f, cx = (grip.x0 + grip.x1) * 0.5f, hw = (grip.x1 - grip.x0) * 0.32f;
+    const float yy = (grip.y0 + grip.y1) * 0.5f + i * 6.f * sc * 0.7f, cx = (grip.x0 + grip.x1) * 0.5f, hw = (grip.x1 - grip.x0) * 0.32f;
     dl->AddLine(ImVec2(cx - hw, yy), ImVec2(cx + hw, yy), WH(zone == 2 ? 230 : 120), 1.6f * sc * 0.8f);
   }
+  const float hrr = headerH * 0.22f, tpad = 5.f * sc;
   // tab switch
   for (int m = 0; m < 2; m++) {
     const BRect &r = m ? seg1 : seg0;
     const bool on = (pendingMode >= 0 ? pendingMode : mode) == m;
     const bool pr = pressedTap && zone == 3 + m;
-    dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), on ? WH(238) : (pr ? WH(60) : WH(20)), rr);
-    if (!on) dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), WH(85), rr, 0, bw);
-    chip_text(dl, font, segFs, r, pad * 0.5f, on ? BK(255) : WH(240), m ? "DEFENSE" : "OFFENSE");
+    dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), on ? WH(238) : (pr ? WH(60) : WH(20)), hrr);
+    if (!on) dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), WH(85), hrr, 0, bw);
+    box_text(dl, font, fs * 0.78f, r, tpad, on ? BK(255) : WH(240), m ? "DEFENSE" : "OFFENSE");
   }
   // team + close
   {
-    static const char *TL[3] = {"TEAM: AUTO", "TEAM: HOME", "TEAM: AWAY"};
-    dl->AddRectFilled(ImVec2(tm.x0, tm.y0), ImVec2(tm.x1, tm.y1), pressedTap && zone == 5 ? WH(60) : WH(20), rr);
-    dl->AddRect(ImVec2(tm.x0, tm.y0), ImVec2(tm.x1, tm.y1), WH(85), rr, 0, bw);
-    chip_text(dl, font, segFs, tm, pad * 0.5f, WH(240), TL[g_sideSel.load()]);
-    dl->AddRectFilled(ImVec2(xr.x0, xr.y0), ImVec2(xr.x1, xr.y1), pressedTap && zone == 6 ? WH(60) : WH(20), rr);
-    dl->AddRect(ImVec2(xr.x0, xr.y0), ImVec2(xr.x1, xr.y1), WH(85), rr, 0, bw);
+    static const char *TL[3] = {"TEAM AUTO", "TEAM HOME", "TEAM AWAY"};
+    dl->AddRectFilled(ImVec2(tm.x0, tm.y0), ImVec2(tm.x1, tm.y1), pressedTap && zone == 5 ? WH(60) : WH(20), hrr);
+    dl->AddRect(ImVec2(tm.x0, tm.y0), ImVec2(tm.x1, tm.y1), WH(85), hrr, 0, bw);
+    box_text(dl, font, fs * 0.78f, tm, tpad, WH(240), TL[g_sideSel.load()]);
+    dl->AddRectFilled(ImVec2(xr.x0, xr.y0), ImVec2(xr.x1, xr.y1), pressedTap && zone == 6 ? WH(60) : WH(20), hrr);
+    dl->AddRect(ImVec2(xr.x0, xr.y0), ImVec2(xr.x1, xr.y1), WH(85), hrr, 0, bw);
     const float cx = (xr.x0 + xr.x1) * 0.5f, cy = (xr.y0 + xr.y1) * 0.5f, d = (xr.y1 - xr.y0) * 0.22f;
     dl->AddLine(ImVec2(cx - d, cy - d), ImVec2(cx + d, cy + d), WH(240), 1.8f * sc * 0.8f);
     dl->AddLine(ImVec2(cx - d, cy + d), ImVec2(cx + d, cy - d), WH(240), 1.8f * sc * 0.8f);
   }
 
-  // ---- the strip
-  dl->PushClipRect(ImVec2(sx0, y0), ImVec2(sx1, y1), true);
+  // ---- the grid of square boxes (drag up / down for more)
+  dl->PushClipRect(ImVec2(gx0 - 1.f, gy0), ImVec2(gx1 + 1.f, gy1), true);
   if (N == 0) {
     const char *msg = g_ready ? "Loading plays..." : "PLAY not available - see the log";
-    const ImVec2 ts = font->CalcTextSizeA(segFs, FLT_MAX, 0.f, msg);
-    dl->AddText(font, segFs, ImVec2(sx0 + (viewW - ts.x) * 0.5f, (y0 + y1 - segFs) * 0.5f), WH(150), msg);
+    const BRect r = {gx0, gy0, gx1, gy0 + box};
+    box_text(dl, font, fs * 0.85f, r, tpad, WH(150), msg);
   }
   for (int k = 0; k < N; k++) {
-    const BRect r = {sx0 - scr + posOf(k), cy0, sx0 - scr + posOf(k) + chipW, cy1};
-    if (r.x1 < sx0 - 2.f || r.x0 > sx1 + 2.f) continue;
+    const BRect r = cellRect(k, scr);
+    if (r.y1 < gy0 - 2.f || r.y0 > gy1 + 2.f) continue;
     const bool queued = mode == 0 ? qo == k : (k < 8 && qd == k);
     const bool active = mode == 1 && k < 8 && act == k && g_lockSet.load() != 0;
     const bool pr = pressedTap && zone == 1 && pressIdx == k;
     const ImU32 fill = queued ? WH(238) : (active ? WH(70) : (pr ? WH(60) : WH(24)));
     dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), fill, rr);
     dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), queued ? WH(255) : (active ? WH(215) : WH(80)), rr, 0, active ? bw * 1.8f : bw);
-    chip_text(dl, font, fs, r, pad * 0.6f, queued ? BK(255) : WH(245), label(k));
+    box_text(dl, font, fs * 0.80f, r, 7.f * sc, queued ? BK(255) : WH(245), label(k));
   }
   dl->PopClipRect();
-  const float fw = 34.f * sc;                                       // fade the edges so it is clear there is more to scroll to
-  if (scr > 2.f) dl->AddRectFilledMultiColor(ImVec2(sx0, y0), ImVec2(sx0 + fw, y1), BK(190), BK(0), BK(0), BK(190));
-  if (scr < maxScroll - 2.f) dl->AddRectFilledMultiColor(ImVec2(sx1 - fw, y0), ImVec2(sx1, y1), BK(0), BK(170), BK(170), BK(0));
-  if (maxScroll > 0.f) {                                            // position line
-    const float ty = y1 - 2.5f * sc, th = fmaxf(24.f * sc, viewW * viewW / contentW);
-    const float tx = sx0 + (viewW - th) * (scr / maxScroll);
-    dl->AddRectFilled(ImVec2(sx0, ty), ImVec2(sx1, ty + 1.5f * sc), WH(30));
-    dl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + th, ty + 1.5f * sc), WH(150));
+  const float fh = 26.f * sc;                                       // fade the edges so it is clear there is more to scroll to
+  if (scr > 2.f) dl->AddRectFilledMultiColor(ImVec2(gx0, gy0), ImVec2(gx1, gy0 + fh), BK(200), BK(200), BK(0), BK(0));
+  if (scr < maxScroll - 2.f) dl->AddRectFilledMultiColor(ImVec2(gx0, gy1 - fh), ImVec2(gx1, gy1), BK(0), BK(0), BK(190), BK(190));
+  if (maxScroll > 0.f) {                                            // position line on the right edge
+    const float tx = x1 - pad * 0.55f, th = fmaxf(24.f * sc, viewH * viewH / contentH);
+    const float ty = gy0 + (viewH - th) * (scr / maxScroll);
+    dl->AddRectFilled(ImVec2(tx, gy0), ImVec2(tx + 1.5f * sc, gy1), WH(30));
+    dl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + 1.5f * sc, ty + th), WH(150));
   }
 }
