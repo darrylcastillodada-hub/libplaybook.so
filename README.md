@@ -1,13 +1,17 @@
-# playbook - standalone PLAY overlay (libplaybook.so) v1.6
+# playbook - standalone PLAY overlay (libplaybook.so) v1.7
 
 Call the game's own offensive plays and defensive sets from a slim bar. Offline single-player only.
 It is a separate library: it does not need libdisplayfx and does not change it.
 
 ## Using it
-- **Open / close the bar: double tap on the LEFT side of the screen**, next to the movement stick
-  (left third of the screen, from a little below the top down to the bottom edge). The right side (shoot / pass buttons) and the centre never count.
-  The touches are not swallowed: the game still gets them, so a double tap there also nudges your player for a moment.
-  For the first 12 seconds a faint box shows where the zone is. The zone is `zx0 / zx1 / zy0 / zy1` in `src/gesture.h`.
+- **Open / close the bar: double tap on the RIGHT side of the screen**, in the free band above the shoot / pass / defense buttons
+  (right 60-94% of the width, 15-38% of the height). The buttons live lower, so double-tapping a controller never opens the bar;
+  a touch on anything outside the zone between the two taps also cancels the pair.
+  It follows each finger by its id, so a double tap with the right thumb works while the left thumb holds the movement stick.
+  The touches are not swallowed: the game still gets them. For the first 12 seconds a faint box shows where the zone is.
+- Different button layout? Put a line `zone=x0,y0,x1,y1` (fractions of the screen from the top left, e.g. `zone=0.60,0.15,0.94,0.38`) in
+  `Android/data/<package>/files/2kplaybook.cfg`. The log shows the zone in use (`gesture zone: ...`).
+- While one finger holds the stick, the bar itself only takes taps once that finger is lifted (the game needs to see the stick finger's touches).
 - The bar: `[grip] [OFFENSE | DEFENSE] [four chips, drag left / right for more] [TEAM: AUTO/HOME/AWAY] [X]`.
   Drag the grip on the left to move the bar. Picking an entry (or X) closes the bar again.
 - **OFFENSE**: 4 quick plays (pick and roll, isolation, post up, default) and then the team's playbook with its real play names.
@@ -46,11 +50,13 @@ Put the files in `lib/arm64-v8a/` of the APK, then re-sign and install.
 (Smali alternative: `System.loadLibrary("playbook")` next to the existing loadLibrary line.)
 
 ## Log
-`Android/data/<package>/files/2kplaybook.log`: `libplaybook v1.6 loaded`, `game library: ...`, `GOT hooks: ...`, `[PB] symbols: ...`, `[PB] hook ...`,
+`Android/data/<package>/files/2kplaybook.log`: `libplaybook v1.7 loaded`, `gesture zone: ...`, `game library: ...`, `GOT hooks: ...`, `[PB] symbols: ...`, `[PB] hook ...`,
 `[PB] play names ...`, and one `[PB] offense ...` / `[PB] defense ...` / `[PB] verify ...` line per call.
 If the bar says `PLAY not available - see the log`, the `[PB]` lines say which game function is missing.
 
 ## Changes
+- **v1.7**: the double-tap zone moved to the right side, above the buttons (the old left zone is gone); the detector follows each finger, so it works with the
+  other thumb on the stick; optional `zone=` line in `2kplaybook.cfg`.
 - **v1.6**: the double-tap zone moved from the top centre to the left side next to the stick; lighter background work (side lookup, list rebuild,
   game-lib search); typo in the `Game_IsGamePaused` fallback name fixed; unused zlib dependency removed; README rewritten; duplicate `src/.github` removed.
 - v1.5: real play names from the game's text table, accept / not-set-up check after a call, double-tap bar.
