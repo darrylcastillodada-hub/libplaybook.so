@@ -159,7 +159,7 @@ static int32_t hk_getEvent(AInputQueue *q, AInputEvent **ev) {
 static EGLContext g_ctx = EGL_NO_CONTEXT;
 static bool g_imguiUp = false;
 static timespec g_last;
-static float g_px = 0.56f, g_py = 0.05f;           // panel position (fraction of the screen); drag [PB] / the header to move
+static float g_px = 0.15f, g_py = 0.12f;           // position (fraction of the screen); drag the PLAYS button / the bar's left grip to move
 static bool g_open = false;
 static const ImVec4 ACC(0.98f, 0.46f, 0.12f, 1.f);
 
@@ -194,78 +194,79 @@ static void imgui_up() {
 
 static long long ms_now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 
-// Closed: one small PLAYS button (hold + drag moves it, a tap opens the list). After a pick the last status line shows next to it
-// for a few seconds. Open: header, OFFENSE / DEFENSE tabs and a scrollable list; choosing an entry hides the window again.
+// Closed: one small PLAYS button (hold + drag moves it, a tap opens the bar).
+// Open: a slim one-line bar (see pb_bar) that shows four plays at a time and scrolls sideways; choosing a play hides it again.
+// The newest status line floats under the button / bar for a few seconds after something happens.
 static void draw_ui(int W, int H) {
   ImGuiIO &io = ImGui::GetIO();
   const ImGuiStyle &sty = ImGui::GetStyle();
-  const float sp = sty.ItemSpacing.x;
+  const float sc = io.FontGlobalScale;
 
-  // status toast (closed state only): shows the newest message for a few seconds
   static char lastMsg[96] = "";
   static long long msgAt = 0;
   const char *m = pb_msg();
   if (strcmp(m, lastMsg) != 0) { snprintf(lastMsg, sizeof lastMsg, "%s", m); msgAt = ms_now(); }
-  const bool toast = !g_open && m[0] && ms_now() - msgAt < 6000;
+  const bool toast = m[0] && ms_now() - msgAt < 6000;
 
+  const float barW = 0.70f * W, barH = ImGui::GetFrameHeight() * 1.55f;
+  if (g_open) {                                        // keep the whole bar on screen
+    const float maxX = 1.f - barW / W, maxY = 1.f - barH / H;
+    if (g_px > maxX) g_px = maxX;
+    if (g_py > maxY) g_py = maxY;
+  }
   ImGui::SetNextWindowPos(ImVec2(g_px * W, g_py * H), ImGuiCond_Always);
-  ImGui::SetNextWindowBgAlpha(g_open ? 0.94f : (toast ? 0.85f : 0.f));   // nothing but the button while idle
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, (g_open || toast) ? sty.WindowBorderSize : 0.f);
-  if (!g_open) ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(sty.WindowPadding.x * 0.35f, sty.WindowPadding.y * 0.35f));
-  ImGui::Begin("##playbook", nullptr,
-               ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
-               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
-  if (!g_open) ImGui::PopStyleVar();
-  ImGui::PopStyleVar();
-
-  auto drag = [&]() {                                  // hold + drag the last item to move the panel
-    if (ImGui::IsItemActive()) {
-      g_px += io.MouseDelta.x / W; g_py += io.MouseDelta.y / H;
-      g_px = g_px < 0.f ? 0.f : (g_px > 0.95f ? 0.95f : g_px);
-      g_py = g_py < 0.f ? 0.f : (g_py > 0.90f ? 0.90f : g_py);
-    }
-  };
+  int flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+              ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBackground;
+  if (g_open) ImGui::SetNextWindowSize(ImVec2(barW, barH), ImGuiCond_Always);
+  else flags |= ImGuiWindowFlags_AlwaysAutoResize;
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, g_open ? ImVec2(0.f, 0.f) : ImVec2(sty.WindowPadding.x * 0.35f, sty.WindowPadding.y * 0.35f));
+  ImGui::Begin("##playbook", nullptr, flags);
+  ImGui::PopStyleVar(2);
 
   if (!g_open) {
     pb_touch();                                        // keep the play list loading while closed
     static float dragAcc = 0.f;                        // how far this press moved: a tap opens, a drag moves
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.f, 0.f, 0.f, 0.60f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.f, 0.f, 0.f, 0.60f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.f, 1.f, 1.f, 0.28f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.f, 1.f, 1.f, 0.38f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.2f * sc);
     const bool clicked = ImGui::Button(" PLAYS ##pbopen");
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(4);
     if (ImGui::IsItemActivated()) dragAcc = 0.f;
-    if (ImGui::IsItemActive()) dragAcc += fabsf(io.MouseDelta.x) + fabsf(io.MouseDelta.y);
-    drag();
-    if (clicked && dragAcc < 10.f * io.FontGlobalScale) g_open = true;
-    if (toast) ImGui::TextUnformatted(m);
-  } else {
-    const float totalW = 0.40f * W;
-    const float aw = totalW - sty.WindowPadding.x * 2.f;
-    const float fh = ImGui::GetFrameHeight();
-    const float xW = fh * 1.25f;
-    const float hx = ImGui::GetCursorPosX();
-    {                                                  // header: "Playbook" (drag handle) ... [X]
-      ImVec2 hp = ImGui::GetCursorScreenPos();
-      const float hh = fh * 1.2f;
-      ImGui::InvisibleButton("##pbhdr", ImVec2(aw - xW - sp, hh));
-      drag();
-      ImFont *font = ImGui::GetFont();
-      const float fs = ImGui::GetFontSize() * 1.45f;
-      ImDrawList *dl = ImGui::GetWindowDrawList();
-      ImVec2 tp(hp.x, hp.y + (hh - fs) * 0.5f);
-      dl->AddText(font, fs, tp, IM_COL32(245, 246, 250, 255), "Play");
-      const float aw2 = font->CalcTextSizeA(fs, FLT_MAX, 0.f, "Play ").x;
-      dl->AddText(font, fs, ImVec2(tp.x + aw2, tp.y), ImGui::GetColorU32(ACC), "book");
-      ImGui::SameLine(hx + aw - xW);
-      if (ImGui::Button("X##pbhide", ImVec2(xW, hh))) g_open = false;
+    if (ImGui::IsItemActive()) {
+      dragAcc += fabsf(io.MouseDelta.x) + fabsf(io.MouseDelta.y);
+      g_px += io.MouseDelta.x / W; g_py += io.MouseDelta.y / H;
+      g_px = g_px < 0.f ? 0.f : (g_px > 0.95f ? 0.95f : g_px);
+      g_py = g_py < 0.f ? 0.f : (g_py > 0.90f ? 0.90f : g_py);
     }
-    bool closeMenu = false;
-    pb_ui(aw, 0.50f * H, closeMenu);                   // tabs + scrolling list
+    if (clicked && dragAcc < 10.f * sc) g_open = true;
+  } else {
+    bool closeMenu = false; float ddx = 0.f, ddy = 0.f;
+    pb_bar(barW, barH, sc, closeMenu, ddx, ddy);
+    g_px += ddx / W; g_py += ddy / H;                  // the grip on the left moves the bar
+    g_px = g_px < 0.f ? 0.f : (g_px > 1.f - barW / W ? 1.f - barW / W : g_px);
+    g_py = g_py < 0.f ? 0.f : (g_py > 1.f - barH / H ? 1.f - barH / H : g_py);
     if (closeMenu) g_open = false;
   }
   ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
   pthread_mutex_lock(&g_inmu);
-  g_rx = wp.x; g_ry = wp.y; g_rw = ws.x; g_rh = ws.y;
+  g_rx = wp.x; g_ry = wp.y; g_rw = ws.x; g_rh = ws.y;  // only the bar / button takes touches; everything else reaches the game
   pthread_mutex_unlock(&g_inmu);
   ImGui::End();
+
+  if (toast) {                                         // small dark pill with the last status, drawn over everything, not touchable
+    ImDrawList *fg = ImGui::GetForegroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    const float fs = ImGui::GetFontSize() * 0.95f, pad = 8.f * sc;
+    const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.f, m);
+    const float tx = wp.x, ty = wp.y + ws.y + 6.f * sc;
+    fg->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + ts.x + 2.f * pad, ty + ts.y + pad), IM_COL32(0, 0, 0, 170), 8.f * sc);
+    fg->AddText(font, fs, ImVec2(tx + pad, ty + pad * 0.5f), IM_COL32(255, 255, 255, 240), m);
+  }
 }
 
 // ---------------------------------------------------------------- per-frame work (runs inside eglSwapBuffers)
