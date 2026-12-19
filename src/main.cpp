@@ -134,8 +134,9 @@ static void load_cfg() {
       char line[160];
       bool customBlocks = false;
       while (fgets(line, sizeof line, f)) {
-        float x0, y0, x1, y1;
-        if (sscanf(line, " zone = %f , %f , %f , %f", &x0, &y0, &x1, &y1) == 4 && x0 >= 0.f && x1 <= 1.f && x0 < x1 && y0 >= 0.f && y1 <= 1.f && y0 < y1) {
+        float x0, y0, x1, y1; int ea = 0;
+        if (sscanf(line, " editany = %d", &ea) == 1) pb_set_edit_any(ea != 0);
+        else if (sscanf(line, " zone = %f , %f , %f , %f", &x0, &y0, &x1, &y1) == 4 && x0 >= 0.f && x1 <= 1.f && x0 < x1 && y0 >= 0.f && y1 <= 1.f && y0 < y1) {
           g_dt.zx0 = x0; g_dt.zy0 = y0; g_dt.zx1 = x1; g_dt.zy1 = y1;
         } else if (sscanf(line, " block = %f , %f , %f , %f", &x0, &y0, &x1, &y1) == 4 && x0 >= 0.f && x1 <= 1.f && x0 < x1 && y0 >= 0.f && y1 <= 1.f && y0 < y1) {
           if (!customBlocks) { g_dt.nblk = 0; customBlocks = true; }      // block= lines in the cfg replace the built-in ones
@@ -145,6 +146,7 @@ static void load_cfg() {
       fclose(f);
     }
   }
+  if (dot) { char fav[320]; snprintf(fav, sizeof fav, "%s", g_logPath); char *d2 = strrchr(fav, '.'); if (d2) { strcpy(d2, ".fav"); pb_set_store_path(fav); } }
   logf_("gesture zone: x %.2f-%.2f, y %.2f-%.2f, %d blocked spots", g_dt.zx0, g_dt.zx1, g_dt.zy0, g_dt.zy1, g_dt.nblk);
   for (int i = 0; i < g_dt.nblk; i++) logf_("gesture block %d: x %.2f-%.2f, y %.2f-%.2f", i, g_dt.blk[i].x0, g_dt.blk[i].x1, g_dt.blk[i].y0, g_dt.blk[i].y1);
 }
@@ -524,7 +526,7 @@ static void *installer(void *) {
 }
 
 __attribute__((constructor)) static void playbook_init() {
-  logf_("libplaybook v1.9 loaded");
+  logf_("libplaybook v1.10 loaded");
   load_cfg();
   pthread_t th;
   pthread_create(&th, nullptr, installer, nullptr);
