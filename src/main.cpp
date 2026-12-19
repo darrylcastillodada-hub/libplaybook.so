@@ -228,7 +228,7 @@ static int32_t hk_getEvent(AInputQueue *q, AInputEvent **ev) {
 static EGLContext g_ctx = EGL_NO_CONTEXT;
 static bool g_imguiUp = false;
 static timespec g_last;
-static float g_px = 0.15f, g_py = 0.12f;           // bar position (fraction of the screen); drag the bar's left grip to move it
+static float g_px = 0.66f, g_py = 0.10f;           // bar position (fraction of the screen); drag the bar's left grip to move it
 static const ImVec4 ACC(0.98f, 0.46f, 0.12f, 1.f);
 
 static void imgui_up() {
@@ -263,7 +263,7 @@ static void imgui_up() {
 static long long ms_now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 
 // Closed: nothing on screen (a double tap in the right-side zone opens the bar; with PB_SHOW_BUTTON a small PLAYS button is shown too).
-// Open: a slim one-line bar (see pb_bar) that shows four plays at a time and scrolls sideways; choosing a play hides it again.
+// Open: a compact panel (see pb_bar): header row + grid of square boxes, 4 x 3 visible, scrolls up / down; choosing a play hides it again.
 // The newest status line floats under the bar for a few seconds after something happens.
 static void draw_ui(int W, int H) {
   ImGuiIO &io = ImGui::GetIO();
@@ -276,7 +276,7 @@ static void draw_ui(int W, int H) {
   if (strcmp(m, lastMsg) != 0) { snprintf(lastMsg, sizeof lastMsg, "%s", m); msgAt = ms_now(); }
   const bool toast = m[0] && ms_now() - msgAt < 6000;
 
-  const float barW = 0.70f * W, barH = ImGui::GetFrameHeight() * 1.55f;
+  float barW = 0.f, barH = 0.f; pb_panel_size((float)W, (float)H, barW, barH);
   auto drawPill = [&](const char *text, float tx, float ty) {   // small dark pill with text, drawn over everything, not touchable
     ImDrawList *fg = ImGui::GetForegroundDrawList();
     ImFont *font = ImGui::GetFont();
@@ -524,7 +524,7 @@ static void *installer(void *) {
 }
 
 __attribute__((constructor)) static void playbook_init() {
-  logf_("libplaybook v1.8 loaded");
+  logf_("libplaybook v1.9 loaded");
   load_cfg();
   pthread_t th;
   pthread_create(&th, nullptr, installer, nullptr);
