@@ -27,5 +27,5 @@ add_library(playbook SHARED
 target_include_directories(playbook PRIVATE ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends ${and64_SOURCE_DIR})
 target_compile_definitions(playbook PRIVATE IMGUI_IMPL_OPENGL_ES3 IMGUI_DISABLE_DEMO_WINDOWS IMGUI_DISABLE_DEBUG_TOOLS)
 target_compile_options(playbook PRIVATE -O2 -Wall -fvisibility=hidden)
-target_link_libraries(playbook PRIVATE GLESv3 EGL android log dl z)
+target_link_libraries(playbook PRIVATE GLESv3 EGL android log dl)
 target_link_options(playbook PRIVATE -Wl,--gc-sections -Wl,-soname,libplaybook.so)
