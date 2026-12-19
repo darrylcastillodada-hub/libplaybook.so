@@ -1,4 +1,4 @@
-# playbook - standalone PLAY overlay (libplaybook.so) v1.8
+# playbook - standalone PLAY overlay (libplaybook.so) v1.9
 
 Call the game's own offensive plays and defensive sets from a slim bar. Offline single-player only.
 It is a separate library: it does not need libdisplayfx and does not change it.
@@ -13,13 +13,14 @@ It is a separate library: it does not need libdisplayfx and does not change it.
   e.g. `zone=0.50,0.06,1.00,1.00`) and one `block=x0,y0,x1,y1` line per controller spot (up to 8, e.g. `block=0.60,0.40,1.00,1.00`).
   `block=` lines in the file replace the built-in blocked spots. The log shows what is in use (`gesture zone: ...`, `gesture block ...`).
   For the first 12 seconds a faint box shows the zone and the blocked spots in red.
-- While one finger holds the stick, the bar itself only takes taps once that finger is lifted (the game needs to see the stick finger's touches).
-- The bar: `[grip] [OFFENSE | DEFENSE] [four chips, drag left / right for more] [TEAM: AUTO/HOME/AWAY] [X]`.
-  Drag the grip on the left to move the bar. Picking an entry (or X) closes the bar again.
-- **OFFENSE**: 4 quick plays (pick and roll, isolation, post up, default) and then the team's playbook with its real play names.
+- While one finger holds the stick, the panel itself only takes taps once that finger is lifted (the game needs to see the stick finger's touches).
+- The panel (v1.9): a small header row `[grip] [OFFENSE] [DEFENSE] [TEAM] [X]` and under it a grid of **square boxes**, 4 across and 3 rows visible
+  (it sits on the right side of the screen, near the thumb). Drag the grip on the left of the header to move the panel. Drag the grid up / down for more boxes.
+  Picking a box (or X) closes the panel again. Long names wrap onto 2-3 lines inside the box.
+- **OFFENSE**: the first row is the 4 quick plays (pick and roll, isolation, post up, default), then the team's playbook with its real play names.
   A play starts on the next live ball / inbound. The bar reports `accepted` or `game did not set it up`.
 - **DEFENSE**: man, 2-3 / 3-2 / 1-3-1 zone, half / full press, half / full trap. The set stays until you pick another one or press `RELEASE DEFENSE`.
-- `TEAM: AUTO / HOME / AWAY`: switch the controlled side if the automatic detection picks the wrong one.
+- `TEAM AUTO / HOME / AWAY`: switch the controlled side if the automatic detection picks the wrong one.
 - Optional: build with `-DPB_SHOW_BUTTON=1` to also keep a small PLAYS button on screen while the bar is closed.
 
 ## How it works
@@ -57,6 +58,7 @@ Put the files in `lib/arm64-v8a/` of the APK, then re-sign and install.
 If the bar says `PLAY not available - see the log`, the `[PB]` lines say which game function is missing.
 
 ## Changes
+- **v1.9**: the long one-line bar is now a compact panel: header row + grid of square boxes (4 x 3 visible, scrolls up / down) so every box is easy to reach with the thumb.
 - **v1.8**: the double-tap zone is now the whole right half minus the controller spots (`block=` rectangles); hint box shows the blocked spots in red.
 - **v1.7**: the double-tap zone moved to the right side, above the buttons (the old left zone is gone); the detector follows each finger, so it works with the
   other thumb on the stick; optional `zone=` line in `2kplaybook.cfg`.
