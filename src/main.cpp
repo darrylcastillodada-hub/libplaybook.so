@@ -4,7 +4,7 @@
 //   * finds the game library by looking for the game's own play-call functions,
 //   * patches the game library's import slots (GOT) for eglSwapBuffers and AInputQueue_getEvent - the same slots other
 //     mods patch, so the hooks chain instead of fighting (no inline hook on libEGL, which the mod menu also uses),
-//   * draws a one-line play bar (opened / closed with a double tap on the LEFT side of the screen, next to the stick) and feeds it touches,
+//   * draws a one-line play bar (opened / closed with a double tap on the RIGHT side of the screen, above the buttons) and feeds it touches,
 //   * hands the real work to playbook.cpp (queued plays/defensive sets run on the game's coach tick).
 //
 // Log: Android/data/<package>/files/2kplaybook.log (and logcat, tag 2KPlaybook). Lines from the play-call part start with [PB].
@@ -115,13 +115,34 @@ static bool jni_display_size(int &W, int &H) {
 }
 
 // ---------------------------------------------------------------- how the bar is opened
-// The bar opens / closes with a double tap on the left side of the screen, next to the movement stick (see gesture.h for the exact zone). Set this to 1 to
+// The bar opens / closes with a double tap on the right side of the screen, in the free band above the buttons (see gesture.h for the exact zone). Set this to 1 to
 // ALSO keep a small PLAYS button on screen while the bar is closed.
 #ifndef PB_SHOW_BUTTON
 #define PB_SHOW_BUTTON 0
 #endif
 static std::atomic<bool> g_open(false);                 // the bar is showing (written by the input thread and the render thread)
 static DoubleTap g_dt;                                  // the double-tap detector (input thread only)
+
+// optional: Android/data/<package>/files/2kplaybook.cfg with a line  zone=x0,y0,x1,y1  (fractions of the screen, from the top left) moves the
+// double-tap zone, e.g. for a custom button layout: zone=0.60,0.15,0.94,0.38
+static void load_cfg() {
+  char path[320]; snprintf(path, sizeof path, "%s", g_logPath);
+  char *dot = strrchr(path, '.');
+  if (dot) {
+    strcpy(dot, ".cfg");
+    if (FILE *f = fopen(path, "r")) {
+      char line[160];
+      while (fgets(line, sizeof line, f)) {
+        float x0, y0, x1, y1;
+        if (sscanf(line, " zone = %f , %f , %f , %f", &x0, &y0, &x1, &y1) == 4 && x0 >= 0.f && x1 <= 1.f && x0 < x1 && y0 >= 0.f && y1 <= 1.f && y0 < y1) {
+          g_dt.zx0 = x0; g_dt.zy0 = y0; g_dt.zx1 = x1; g_dt.zy1 = y1;
+        }
+      }
+      fclose(f);
+    }
+  }
+  logf_("gesture zone: x %.2f-%.2f, y %.2f-%.2f", g_dt.zx0, g_dt.zx1, g_dt.zy0, g_dt.zy1);
+}
 
 // ---------------------------------------------------------------- touch input
 struct TouchEv { int kind; float x, y; bool down; };   // kind 0 = pointer position, 1 = button
@@ -134,7 +155,8 @@ static float g_rx = 0, g_ry = 0, g_rw = 0, g_rh = 0;   // panel rectangle in scr
 static bool handle_input(AInputEvent *ev) {
   if (AInputEvent_getType(ev) != AINPUT_EVENT_TYPE_MOTION) return false;
   if ((AInputEvent_getSource(ev) & AINPUT_SOURCE_TOUCHSCREEN) != AINPUT_SOURCE_TOUCHSCREEN) return false;
-  const int a = AMotionEvent_getAction(ev) & AMOTION_EVENT_ACTION_MASK;
+  const int act = AMotionEvent_getAction(ev);
+  const int a = act & AMOTION_EVENT_ACTION_MASK;
   const float x = AMotionEvent_getX(ev, 0), y = AMotionEvent_getY(ev, 0);
   bool swallow = false;
   pthread_mutex_lock(&g_inmu);
@@ -154,10 +176,36 @@ static bool handle_input(AInputEvent *ev) {
     swallow = true;
   }
   pthread_mutex_unlock(&g_inmu);
-  // every touch that is not for the bar still goes to the game; it is only watched for a double tap in the gesture zone
-  if (!swallow && g_dispW > 0 && g_dispH > 0 &&
-      g_dt.feed(a, x, y, (long long)(AMotionEvent_getEventTime(ev) / 1000000ll), (float)g_dispW, (float)g_dispH))
-    g_open = !g_open;
+  // every touch that is not for the bar still goes to the game; it is only watched for a double tap in the gesture zone.
+  // The watch follows each finger by its id, so a double tap with the right thumb counts while the left thumb holds the stick.
+  if (!swallow && g_dispW > 0 && g_dispH > 0) {
+    const float W = (float)g_dispW, H = (float)g_dispH;
+    const long long ms = (long long)(AMotionEvent_getEventTime(ev) / 1000000ll);
+    const size_t n = AMotionEvent_getPointerCount(ev);
+    const size_t ai = (size_t)((act & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+    bool opened = false;
+    switch (a) {
+      case AMOTION_EVENT_ACTION_DOWN:
+        g_dt.down(AMotionEvent_getPointerId(ev, 0), x, y, ms, W, H);
+        break;
+      case AMOTION_EVENT_ACTION_POINTER_DOWN:
+        if (ai < n) g_dt.down(AMotionEvent_getPointerId(ev, ai), AMotionEvent_getX(ev, ai), AMotionEvent_getY(ev, ai), ms, W, H);
+        break;
+      case AMOTION_EVENT_ACTION_MOVE:
+        for (size_t i = 0; i < n; i++) g_dt.move(AMotionEvent_getPointerId(ev, i), AMotionEvent_getX(ev, i), AMotionEvent_getY(ev, i), H);
+        break;
+      case AMOTION_EVENT_ACTION_UP:
+        opened = g_dt.up(AMotionEvent_getPointerId(ev, 0), x, y, ms, H);
+        break;
+      case AMOTION_EVENT_ACTION_POINTER_UP:
+        if (ai < n) opened = g_dt.up(AMotionEvent_getPointerId(ev, ai), AMotionEvent_getX(ev, ai), AMotionEvent_getY(ev, ai), ms, H);
+        break;
+      case AMOTION_EVENT_ACTION_CANCEL:
+        g_dt.cancel();
+        break;
+    }
+    if (opened) g_open = !g_open;
+  }
   return swallow;
 }
 
@@ -209,7 +257,7 @@ static void imgui_up() {
 
 static long long ms_now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 
-// Closed: nothing on screen (a double tap on the left side opens the bar; with PB_SHOW_BUTTON a small PLAYS button is shown too).
+// Closed: nothing on screen (a double tap in the right-side zone opens the bar; with PB_SHOW_BUTTON a small PLAYS button is shown too).
 // Open: a slim one-line bar (see pb_bar) that shows four plays at a time and scrolls sideways; choosing a play hides it again.
 // The newest status line floats under the bar for a few seconds after something happens.
 static void draw_ui(int W, int H) {
@@ -248,7 +296,7 @@ static void draw_ui(int W, int H) {
       const ImVec2 a(g_dt.zx0 * W, g_dt.zy0 * H), b(g_dt.zx1 * W, g_dt.zy1 * H);
       fg->AddRectFilled(a, b, IM_COL32(255, 255, 255, 14), 12.f * sc);
       fg->AddRect(a, b, IM_COL32(255, 255, 255, 80), 12.f * sc, 0, 1.2f * sc);
-      const char *t = "Double-tap here for the playbook";   // the zone is drawn on the left side (gesture.h)
+      const char *t = "Double-tap here for the playbook";   // the zone is drawn on the right side (gesture.h)
       const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize() * 0.95f, FLT_MAX, 0.f, t);
       drawPill(t, (a.x + b.x) * 0.5f - ts.x * 0.5f - 8.f * sc, (a.y + b.y) * 0.5f - ts.y * 0.5f);
     } else if (toast) {
@@ -466,7 +514,8 @@ static void *installer(void *) {
 }
 
 __attribute__((constructor)) static void playbook_init() {
-  logf_("libplaybook v1.6 loaded");
+  logf_("libplaybook v1.7 loaded");
+  load_cfg();
   pthread_t th;
   pthread_create(&th, nullptr, installer, nullptr);
   pthread_detach(th);
