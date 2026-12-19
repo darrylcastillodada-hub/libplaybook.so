@@ -25,6 +25,7 @@
 #include <atomic>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -89,8 +90,9 @@ static bool safe_read(const void *p, void *out, size_t n) {
 }
 
 // ---------------------------------------------------------------- state
+#define PB_MAXP 64                                           // most offense entries per side: 4 quick plays + the playbook
 struct OffSlot { unsigned id; unsigned crc; char name[32]; };
-static OffSlot g_off[2][16];
+static OffSlot g_off[2][PB_MAXP];
 static int g_offN[2] = {0, 0};
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;     // guards g_off / g_offN / g_msg
 static char g_msg[96] = "";
@@ -219,7 +221,7 @@ static void verify_tick() {
 // ---------------------------------------------------------------- offense slot list
 static void rebuild_off(int side) {
   if (side < 0 || side > 1 || !f_GetPlay) return;
-  OffSlot tmp[16]; memset(tmp, 0, sizeof tmp);
+  OffSlot tmp[PB_MAXP]; memset(tmp, 0, sizeof tmp);
   int n = 0, named = 0;
   // Quick plays (checked against the game's QuickPlay_Setup): 1 = pick and roll, 2 = isolation, 3 = post up.
   // QUICK_PLAY 4 (id 0x35) is rejected by the game's setup and can never start, so it is not offered.
@@ -236,8 +238,8 @@ static void rebuild_off(int side) {
   }
   int teamPb = f_TeamPb ? f_TeamPb(side) : 0;
   int pbs[2] = {teamPb > 0 ? teamPb : 0x21, 5};                     // the team's playbook, then the general one
-  for (int b = 0; b < 2 && n < 16; b++) {
-    for (int s = 0; s < 63 && n < 16; s++) {
+  for (int b = 0; b < 2 && n < PB_MAXP; b++) {
+    for (int s = 0; s < 63 && n < PB_MAXP; s++) {
       unsigned id = f_GetPlay(pbs[b], s);
       if (!id) continue;
       unsigned low = id & 0xf;
@@ -401,7 +403,7 @@ static bool hook1(void *h, const char *name, void *repl, void **orig) {
 void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   if (g_ready) return;
   s_log = logfn;
-  pblog("playbook module v1.3");
+  pblog("playbook module v1.4");
   if (gameLib && gameLib[0]) snprintf(PB_GAME_LIB, sizeof PB_GAME_LIB, "%s", gameLib);
   void *h = dlopen(PB_GAME_LIB, RTLD_NOW | RTLD_NOLOAD);
   if (!h) { pblog("game library not loaded (%s)", PB_GAME_LIB); return; }
@@ -464,25 +466,30 @@ const char *pb_msg() {
 }
 
 // ---------------------------------------------------------------- UI
-void pb_ui(float aw, bool &dirty) {
-  (void)dirty;
+// While the small PLAYS button is shown (list closed) the host calls this so the play list keeps loading in the background.
+void pb_touch() { g_uiTouch = now_ms(); }
+
+// The list window: OFFENSE / DEFENSE tabs and one scrollable list (drag it with a finger). Choosing an entry queues it and
+// sets closeMenu so the host hides the window. aw = width, listH = height of the scrolling list.
+void pb_ui(float aw, float listH, bool &closeMenu) {
   g_uiTouch = now_ms();
+  ImGuiIO &io = ImGui::GetIO();
   const float sp = ImGui::GetStyle().ItemSpacing.x;
   const ImVec4 ACC(0.98f, 0.46f, 0.12f, 1.f), GRN(0.14f, 0.55f, 0.28f, 1.f);
   if (!g_ready) {
     ImGui::TextWrapped("PLAY is not available: the game's play-call functions or hooks could not be set up (see the log, lines starting with [PB]).");
     return;
   }
-  static int mode = 0, page = 0;                                    // 0 offense, 1 defense
+  static int mode = 0;                                              // 0 offense, 1 defense
   const int side = g_curSide.load();
 
-  { // row 1: mode + team selector
+  { // tabs + team selector
     const float bw = (aw - 2.f * sp) / 3.f;
     for (int m = 0; m < 2; m++) {
       if (m) ImGui::SameLine();
       const bool on = mode == m;
       if (on) ImGui::PushStyleColor(ImGuiCol_Button, ACC);
-      if (ImGui::Button(m ? "DEFENSE##pbm1" : "OFFENSE##pbm0", ImVec2(bw, 0.f))) { mode = m; page = 0; }
+      if (ImGui::Button(m ? "DEFENSE##pbm1" : "OFFENSE##pbm0", ImVec2(bw, 0.f))) mode = m;
       if (on) ImGui::PopStyleColor();
     }
     ImGui::SameLine();
@@ -490,46 +497,61 @@ void pb_ui(float aw, bool &dirty) {
     if (ImGui::Button(tl[g_sideSel.load()], ImVec2(bw, 0.f))) { g_sideSel = (g_sideSel.load() + 1) % 3; g_forceBuild = true; }
   }
 
-  // rows 2-5: up to 8 entries per page, 2 columns
-  OffSlot snap[16]; int n = 0;
+  OffSlot snap[PB_MAXP]; int n = 0;
   if (mode == 0) {
     pthread_mutex_lock(&g_mu);
-    if (side >= 0) { n = g_offN[side]; memcpy(snap, g_off[side], sizeof snap); }
+    if (side >= 0) { n = g_offN[side]; memcpy(snap, g_off[side], sizeof(OffSlot) * (size_t)n); }
     pthread_mutex_unlock(&g_mu);
-  } else n = 8;
-  const int pages = n > 0 ? (n + 7) / 8 : 1;
-  if (page >= pages) page = 0;
-  const float cw = (aw - sp) / 2.f;
+  }
   const int qo = q_off.load(), qd = q_def.load(), act = g_lockSlot.load();
-  for (int i = 0; i < 8; i++) {
-    const int k = page * 8 + i;
-    if (i & 1) ImGui::SameLine();
-    if (k >= n) { ImGui::Dummy(ImVec2(cw, ImGui::GetFrameHeight())); continue; }
-    const char *nm = mode == 0 ? snap[k].name : DEFNAME[k];
-    char lb[48]; snprintf(lb, sizeof lb, "%s##pb%d_%d", nm, mode, k);
-    const bool queued = mode == 0 ? qo == k : qd == k;
-    const bool active = mode == 1 && act == k && g_lockSet.load() != 0;
+  const float rowH = ImGui::GetFrameHeight() * 1.35f;
+  const float slop = 8.f * io.FontGlobalScale;                      // finger movement that still counts as a tap
+
+  ImGui::BeginChild("##pblist", ImVec2(aw, listH), ImGuiChildFlags_Borders);
+  // touch scrolling: ImGui only scrolls with a wheel or its scrollbar, so a finger drag on the list moves it by hand
+  static bool dragOn = false; static float dragDist = 0.f;
+  const bool onBar = io.MousePos.x > ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize;   // the scrollbar scrolls itself
+  if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(0) && !onBar) { dragOn = true; dragDist = 0.f; }
+  if (dragOn) {
+    if (ImGui::IsMouseDown(0)) {
+      dragDist += fabsf(io.MouseDelta.x) + fabsf(io.MouseDelta.y);
+      if (dragDist > slop) ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+    } else dragOn = false;
+  }
+  ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.04f, 0.5f));
+  // one full-width row; true = tapped (a drag that scrolled the list is not a tap)
+  auto row = [&](const char *label, int id, bool queued, bool active) -> bool {
+    char lb[64]; snprintf(lb, sizeof lb, "%s##pbr%d_%d", label, mode, id);
     if (queued) ImGui::PushStyleColor(ImGuiCol_Button, ACC);
     else if (active) ImGui::PushStyleColor(ImGuiCol_Button, GRN);
-    if (ImGui::Button(lb, ImVec2(cw, 0.f))) {
-      if (side < 0) setmsg("no controlled team found - try Team: Home / Away");
-      else {
-        q_side = side;
-        if (mode == 0) { q_offExp = g_tick.load() + 1800ull; q_off = k; setmsg("NEXT: %s", nm); }
-        else           { q_defExp = g_tick.load() + 3600ull; q_def = k; setmsg("NEXT: %s", nm); }
-      }
-    }
+    const bool hit = ImGui::Button(lb, ImVec2(ImGui::GetContentRegionAvail().x, rowH));
     if (queued || active) ImGui::PopStyleColor();
-  }
+    return hit && dragDist <= slop;
+  };
+  auto choose = [&](const char *nm, bool offense, int k) {
+    if (side < 0) { setmsg("no controlled team found - try Team: Home / Away"); return; }
+    q_side = side;
+    if (offense) { q_offExp = g_tick.load() + 1800ull; q_off = k; }
+    else         { q_defExp = g_tick.load() + 3600ull; q_def = k; }
+    setmsg("NEXT: %s", nm);
+    closeMenu = true;
+  };
 
-  { // row 6: page navigation (Release lives in the bottom bar)
-    const float bw = (aw - 2.f * sp) / 3.f;
-    if (ImGui::Button("<##pbp", ImVec2(bw, 0.f))) page = page > 0 ? page - 1 : pages - 1;
-    ImGui::SameLine();
-    char pl[24]; snprintf(pl, sizeof pl, "%d / %d##pbpg", page + 1, pages);
-    ImGui::Button(pl, ImVec2(bw, 0.f));
-    ImGui::SameLine();
-    if (ImGui::Button(">##pbn", ImVec2(bw, 0.f))) page = (page + 1) % pages;
+  if (mode == 0) {
+    if (n == 0) ImGui::TextDisabled("Loading plays... (they load while the game is running)");
+    for (int k = 0; k < n; k++) {
+      if (k == 0) ImGui::TextDisabled("QUICK PLAYS");
+      if (k == 4) ImGui::TextDisabled("PLAYBOOK (%d)", n - 4);
+      if (row(snap[k].name, k, qo == k, false)) choose(snap[k].name, true, k);
+    }
+  } else {
+    ImGui::TextDisabled("DEFENSIVE SETS");
+    for (int k = 0; k < 8; k++)
+      if (row(DEFNAME[k], k, qd == k, act == k && g_lockSet.load() != 0)) choose(DEFNAME[k], false, k);
+    ImGui::Dummy(ImVec2(0.f, sp));
+    if (row("Release defense (back to auto)", 99, false, false)) { g_relDef = true; closeMenu = true; }
   }
-  ImGui::TextDisabled("side %d  tap a play; it runs on the next live ball", side);
+  ImGui::PopStyleVar();
+  ImGui::EndChild();
+  ImGui::TextDisabled("%s", pb_msg()[0] ? pb_msg() : "tap a play; it runs on the next live ball");
 }
