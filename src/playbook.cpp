@@ -25,6 +25,7 @@
 #include <atomic>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -403,7 +404,7 @@ static bool hook1(void *h, const char *name, void *repl, void **orig) {
 void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   if (g_ready) return;
   s_log = logfn;
-  pblog("playbook module v1.4");
+  pblog("playbook module v1.5");
   if (gameLib && gameLib[0]) snprintf(PB_GAME_LIB, sizeof PB_GAME_LIB, "%s", gameLib);
   void *h = dlopen(PB_GAME_LIB, RTLD_NOW | RTLD_NOLOAD);
   if (!h) { pblog("game library not loaded (%s)", PB_GAME_LIB); return; }
@@ -469,89 +470,194 @@ const char *pb_msg() {
 // While the small PLAYS button is shown (list closed) the host calls this so the play list keeps loading in the background.
 void pb_touch() { g_uiTouch = now_ms(); }
 
-// The list window: OFFENSE / DEFENSE tabs and one scrollable list (drag it with a finger). Choosing an entry queues it and
-// sets closeMenu so the host hides the window. aw = width, listH = height of the scrolling list.
-void pb_ui(float aw, float listH, bool &closeMenu) {
-  g_uiTouch = now_ms();
-  ImGuiIO &io = ImGui::GetIO();
-  const float sp = ImGui::GetStyle().ItemSpacing.x;
-  const ImVec4 ACC(0.98f, 0.46f, 0.12f, 1.f), GRN(0.14f, 0.55f, 0.28f, 1.f);
-  if (!g_ready) {
-    ImGui::TextWrapped("PLAY is not available: the game's play-call functions or hooks could not be set up (see the log, lines starting with [PB]).");
-    return;
-  }
-  static int mode = 0;                                              // 0 offense, 1 defense
-  const int side = g_curSide.load();
+// ---------------------------------------------------------------- the one-line bar
+// A slim black and white glass strip: [grip] [OFFENSE|DEFENSE] [ four chips visible, drag left/right for the rest ] [team] [X].
+// Everything is drawn by hand so it can be thin and semi transparent. Taps and drags are decided here from the raw touch
+// (a press that moves more than a few pixels scrolls the strip and is never a tap).
+static inline ImU32 WH(int a) { return IM_COL32(255, 255, 255, a); }
+static inline ImU32 BK(int a) { return IM_COL32(0, 0, 0, a); }
+struct BRect { float x0, y0, x1, y1; bool in(float x, float y) const { return x >= x0 && x <= x1 && y >= y0 && y <= y1; } };
 
-  { // tabs + team selector
-    const float bw = (aw - 2.f * sp) / 3.f;
-    for (int m = 0; m < 2; m++) {
-      if (m) ImGui::SameLine();
-      const bool on = mode == m;
-      if (on) ImGui::PushStyleColor(ImGuiCol_Button, ACC);
-      if (ImGui::Button(m ? "DEFENSE##pbm1" : "OFFENSE##pbm0", ImVec2(bw, 0.f))) mode = m;
-      if (on) ImGui::PopStyleColor();
+// text centered in a chip; shrinks a little when too long, then cuts with ".."
+static void chip_text(ImDrawList *dl, ImFont *font, float fs, const BRect &r, float padX, ImU32 col, const char *text) {
+  const float maxW = (r.x1 - r.x0) - 2.f * padX;
+  float sz = fs;
+  ImVec2 ts = font->CalcTextSizeA(sz, FLT_MAX, 0.f, text);
+  if (ts.x > maxW) { sz = fs * fmaxf(0.74f, maxW / ts.x); ts = font->CalcTextSizeA(sz, FLT_MAX, 0.f, text); }
+  char buf[48]; const char *t = text;
+  if (ts.x > maxW) {
+    for (int n = (int)strlen(text) - 1; n > 1; n--) {
+      snprintf(buf, sizeof buf, "%.*s..", n, text);
+      ts = font->CalcTextSizeA(sz, FLT_MAX, 0.f, buf);
+      if (ts.x <= maxW) break;
     }
-    ImGui::SameLine();
-    const char *tl[3] = {"Team: Auto##pbt", "Team: Home##pbt", "Team: Away##pbt"};
-    if (ImGui::Button(tl[g_sideSel.load()], ImVec2(bw, 0.f))) { g_sideSel = (g_sideSel.load() + 1) % 3; g_forceBuild = true; }
+    t = buf;
   }
+  dl->AddText(font, sz, ImVec2(r.x0 + ((r.x1 - r.x0) - ts.x) * 0.5f, r.y0 + ((r.y1 - r.y0) - sz) * 0.5f), col, t);
+}
 
-  OffSlot snap[PB_MAXP]; int n = 0;
-  if (mode == 0) {
+// Draws the bar into the current (borderless, background-less) window, whose size is w x h. sc = UI scale.
+// closeMenu: set when the user picked something or pressed X. dragDX/dragDY: how far the grip was dragged this frame.
+void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &dragDY) {
+  g_uiTouch = now_ms();
+  dragDX = dragDY = 0.f;
+  ImGuiIO &io = ImGui::GetIO();
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  ImFont *font = ImGui::GetFont();
+  const ImVec2 o = ImGui::GetWindowPos();
+  const float x0 = o.x, y0 = o.y, x1 = o.x + w, y1 = o.y + h;
+  const float fs = ImGui::GetFontSize(), segFs = fs * 0.92f;
+  const float pad = h * 0.16f, gap = 7.f * sc, groupGap = 22.f * sc, slop = 8.f * sc;
+  const float cy0 = y0 + pad, cy1 = y1 - pad, rr = (cy1 - cy0) * 0.28f, bw = 1.3f * sc * 0.6f;
+  const float dt = io.DeltaTime > 0.f ? io.DeltaTime : 1.f / 60.f;
+
+  static int mode = 0, pendingMode = -1;                            // 0 offense, 1 defense
+  static float scrollX[2] = {0.f, 0.f};
+  static float vel = 0.f;                                           // strip momentum, px/s
+  static int zone = 0, pressIdx = -1;                               // what the current press started on
+  static float dragDist = 0.f;
+  if (pendingMode >= 0) { mode = pendingMode; pendingMode = -1; vel = 0.f; }
+
+  // ---- layout
+  const BRect grip = {x0 + pad, y0, x0 + pad + h * 0.42f, y1};
+  const float segW = font->CalcTextSizeA(segFs, FLT_MAX, 0.f, "DEFENSE").x + pad * 2.4f;
+  const BRect seg0 = {grip.x1 + gap * 0.5f, cy0, grip.x1 + gap * 0.5f + segW, cy1};
+  const BRect seg1 = {seg0.x1 + gap, cy0, seg0.x1 + gap + segW, cy1};
+  const BRect xr   = {x1 - pad - (cy1 - cy0), cy0, x1 - pad, cy1};
+  const float teamW = font->CalcTextSizeA(segFs, FLT_MAX, 0.f, "TEAM: HOME").x + pad * 2.4f;
+  const BRect tm   = {xr.x0 - gap - teamW, cy0, xr.x0 - gap, cy1};
+  const float sx0 = seg1.x1 + gap * 2.f, sx1 = tm.x0 - gap * 2.f, viewW = sx1 - sx0;
+  const float chipW = (viewW - 3.f * gap) / 4.f;                    // four chips fit the strip
+
+  // ---- data for the current tab
+  const int side = g_curSide.load();
+  OffSlot snap[PB_MAXP]; int nOff = 0;
+  if (mode == 0 && g_ready) {
     pthread_mutex_lock(&g_mu);
-    if (side >= 0) { n = g_offN[side]; memcpy(snap, g_off[side], sizeof(OffSlot) * (size_t)n); }
+    if (side >= 0) { nOff = g_offN[side]; memcpy(snap, g_off[side], sizeof(OffSlot) * (size_t)nOff); }
     pthread_mutex_unlock(&g_mu);
   }
-  const int qo = q_off.load(), qd = q_def.load(), act = g_lockSlot.load();
-  const float rowH = ImGui::GetFrameHeight() * 1.35f;
-  const float slop = 8.f * io.FontGlobalScale;                      // finger movement that still counts as a tap
-
-  ImGui::BeginChild("##pblist", ImVec2(aw, listH), ImGuiChildFlags_Borders);
-  // touch scrolling: ImGui only scrolls with a wheel or its scrollbar, so a finger drag on the list moves it by hand
-  static bool dragOn = false; static float dragDist = 0.f;
-  const bool onBar = io.MousePos.x > ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize;   // the scrollbar scrolls itself
-  if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(0) && !onBar) { dragOn = true; dragDist = 0.f; }
-  if (dragOn) {
-    if (ImGui::IsMouseDown(0)) {
-      dragDist += fabsf(io.MouseDelta.x) + fabsf(io.MouseDelta.y);
-      if (dragDist > slop) ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-    } else dragOn = false;
-  }
-  ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.04f, 0.5f));
-  // one full-width row; true = tapped (a drag that scrolled the list is not a tap)
-  auto row = [&](const char *label, int id, bool queued, bool active) -> bool {
-    char lb[64]; snprintf(lb, sizeof lb, "%s##pbr%d_%d", label, mode, id);
-    if (queued) ImGui::PushStyleColor(ImGuiCol_Button, ACC);
-    else if (active) ImGui::PushStyleColor(ImGuiCol_Button, GRN);
-    const bool hit = ImGui::Button(lb, ImVec2(ImGui::GetContentRegionAvail().x, rowH));
-    if (queued || active) ImGui::PopStyleColor();
-    return hit && dragDist <= slop;
+  const int N = mode == 0 ? nOff : (g_ready ? 9 : 0);               // defense: 8 sets + "release"
+  const int firstGroupEnd = mode == 0 ? 4 : 8;                      // quick plays | playbook, sets | release
+  auto label = [&](int k) -> const char * { return mode == 0 ? snap[k].name : (k < 8 ? DEFNAME[k] : "RELEASE DEFENSE"); };
+  auto posOf = [&](int k) { return k * (chipW + gap) + (k >= firstGroupEnd ? groupGap : 0.f); };
+  const float contentW = N > 0 ? posOf(N - 1) + chipW : 0.f;
+  const float maxScroll = fmaxf(0.f, contentW - viewW);
+  auto chipAt = [&](float px) -> int {
+    const float rel = px - sx0 + scrollX[mode];
+    for (int k = 0; k < N; k++) { const float a = posOf(k); if (rel >= a && rel <= a + chipW) return k; }
+    return -1;
   };
-  auto choose = [&](const char *nm, bool offense, int k) {
-    if (side < 0) { setmsg("no controlled team found - try Team: Home / Away"); return; }
+  const int qo = q_off.load(), qd = q_def.load(), act = g_lockSlot.load();
+
+  auto choose = [&](int k) {
+    if (mode == 1 && k == 8) { g_relDef = true; closeMenu = true; return; }
+    const char *nm = label(k);
+    if (side < 0) { setmsg("no controlled team found - try TEAM: HOME / AWAY"); return; }
     q_side = side;
-    if (offense) { q_offExp = g_tick.load() + 1800ull; q_off = k; }
-    else         { q_defExp = g_tick.load() + 3600ull; q_def = k; }
+    if (mode == 0) { q_offExp = g_tick.load() + 1800ull; q_off = k; }
+    else           { q_defExp = g_tick.load() + 3600ull; q_def = k; }
     setmsg("NEXT: %s", nm);
     closeMenu = true;
   };
 
-  if (mode == 0) {
-    if (n == 0) ImGui::TextDisabled("Loading plays... (they load while the game is running)");
-    for (int k = 0; k < n; k++) {
-      if (k == 0) ImGui::TextDisabled("QUICK PLAYS");
-      if (k == 4) ImGui::TextDisabled("PLAYBOOK (%d)", n - 4);
-      if (row(snap[k].name, k, qo == k, false)) choose(snap[k].name, true, k);
-    }
-  } else {
-    ImGui::TextDisabled("DEFENSIVE SETS");
-    for (int k = 0; k < 8; k++)
-      if (row(DEFNAME[k], k, qd == k, act == k && g_lockSet.load() != 0)) choose(DEFNAME[k], false, k);
-    ImGui::Dummy(ImVec2(0.f, sp));
-    if (row("Release defense (back to auto)", 99, false, false)) { g_relDef = true; closeMenu = true; }
+  // ---- touch
+  const bool down = ImGui::IsMouseDown(0);
+  if (ImGui::IsMouseClicked(0)) {
+    const float px = io.MouseClickedPos[0].x, py = io.MouseClickedPos[0].y;
+    zone = 0; pressIdx = -1; dragDist = 0.f;
+    if (xr.in(px, py)) zone = 6;
+    else if (tm.in(px, py)) zone = 5;
+    else if (seg1.in(px, py)) zone = 4;
+    else if (seg0.in(px, py)) zone = 3;
+    else if (grip.in(px, py)) zone = 2;
+    else if (px >= sx0 && px <= sx1 && py >= y0 && py <= y1) { zone = 1; vel = 0.f; pressIdx = chipAt(px); }
   }
-  ImGui::PopStyleVar();
-  ImGui::EndChild();
-  ImGui::TextDisabled("%s", pb_msg()[0] ? pb_msg() : "tap a play; it runs on the next live ball");
+  if (down && zone) {
+    dragDist += fabsf(io.MouseDelta.x) + fabsf(io.MouseDelta.y);
+    if (zone == 2) { dragDX = io.MouseDelta.x; dragDY = io.MouseDelta.y; }
+    if (zone == 1 && dragDist > slop) { scrollX[mode] -= io.MouseDelta.x; vel = vel * 0.5f + (-io.MouseDelta.x / dt) * 0.5f; }
+  }
+  if (ImGui::IsMouseReleased(0) && zone) {
+    if (dragDist <= slop) {                                         // a tap
+      if (zone == 3) pendingMode = 0;
+      else if (zone == 4) pendingMode = 1;
+      else if (zone == 5) { g_sideSel = (g_sideSel.load() + 1) % 3; g_forceBuild = true; }
+      else if (zone == 6) closeMenu = true;
+      else if (zone == 1 && pressIdx >= 0) choose(pressIdx);
+      vel = 0.f;
+    } else if (zone == 1) {                                         // a flick: let it glide
+      vel = fminf(5000.f, fmaxf(-5000.f, vel));
+      if (fabsf(vel) < 200.f) vel = 0.f;
+    }
+    zone = 0;
+  }
+  if (zone != 1) {                                                  // momentum
+    if (fabsf(vel) > 15.f) { scrollX[mode] += vel * dt; vel *= expf(-3.2f * dt); } else vel = 0.f;
+  }
+  if (scrollX[mode] < 0.f) { scrollX[mode] = 0.f; vel = 0.f; }
+  if (scrollX[mode] > maxScroll) { scrollX[mode] = maxScroll; vel = 0.f; }
+  const float scr = scrollX[mode];
+  const bool pressedTap = down && dragDist <= slop;
+
+  // ---- background: left-to-right black gradient, a faint white sheen on top, a thin white edge
+  dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y1), BK(215), BK(115), BK(115), BK(215));
+  dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y0 + h * 0.5f), WH(30), WH(30), WH(0), WH(0));
+  dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), WH(70), 0.f, 0, bw);
+
+  // grip (three short lines)
+  for (int i = -1; i <= 1; i++) {
+    const float yy = (y0 + y1) * 0.5f + i * 6.f * sc * 0.5f * 1.4f, cx = (grip.x0 + grip.x1) * 0.5f, hw = (grip.x1 - grip.x0) * 0.32f;
+    dl->AddLine(ImVec2(cx - hw, yy), ImVec2(cx + hw, yy), WH(zone == 2 ? 230 : 120), 1.6f * sc * 0.8f);
+  }
+  // tab switch
+  for (int m = 0; m < 2; m++) {
+    const BRect &r = m ? seg1 : seg0;
+    const bool on = (pendingMode >= 0 ? pendingMode : mode) == m;
+    const bool pr = pressedTap && zone == 3 + m;
+    dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), on ? WH(238) : (pr ? WH(60) : WH(20)), rr);
+    if (!on) dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), WH(85), rr, 0, bw);
+    chip_text(dl, font, segFs, r, pad * 0.5f, on ? BK(255) : WH(240), m ? "DEFENSE" : "OFFENSE");
+  }
+  // team + close
+  {
+    static const char *TL[3] = {"TEAM: AUTO", "TEAM: HOME", "TEAM: AWAY"};
+    dl->AddRectFilled(ImVec2(tm.x0, tm.y0), ImVec2(tm.x1, tm.y1), pressedTap && zone == 5 ? WH(60) : WH(20), rr);
+    dl->AddRect(ImVec2(tm.x0, tm.y0), ImVec2(tm.x1, tm.y1), WH(85), rr, 0, bw);
+    chip_text(dl, font, segFs, tm, pad * 0.5f, WH(240), TL[g_sideSel.load()]);
+    dl->AddRectFilled(ImVec2(xr.x0, xr.y0), ImVec2(xr.x1, xr.y1), pressedTap && zone == 6 ? WH(60) : WH(20), rr);
+    dl->AddRect(ImVec2(xr.x0, xr.y0), ImVec2(xr.x1, xr.y1), WH(85), rr, 0, bw);
+    const float cx = (xr.x0 + xr.x1) * 0.5f, cy = (xr.y0 + xr.y1) * 0.5f, d = (xr.y1 - xr.y0) * 0.22f;
+    dl->AddLine(ImVec2(cx - d, cy - d), ImVec2(cx + d, cy + d), WH(240), 1.8f * sc * 0.8f);
+    dl->AddLine(ImVec2(cx - d, cy + d), ImVec2(cx + d, cy - d), WH(240), 1.8f * sc * 0.8f);
+  }
+
+  // ---- the strip
+  dl->PushClipRect(ImVec2(sx0, y0), ImVec2(sx1, y1), true);
+  if (N == 0) {
+    const char *msg = g_ready ? "Loading plays..." : "PLAY not available - see the log";
+    const ImVec2 ts = font->CalcTextSizeA(segFs, FLT_MAX, 0.f, msg);
+    dl->AddText(font, segFs, ImVec2(sx0 + (viewW - ts.x) * 0.5f, (y0 + y1 - segFs) * 0.5f), WH(150), msg);
+  }
+  for (int k = 0; k < N; k++) {
+    const BRect r = {sx0 - scr + posOf(k), cy0, sx0 - scr + posOf(k) + chipW, cy1};
+    if (r.x1 < sx0 - 2.f || r.x0 > sx1 + 2.f) continue;
+    const bool queued = mode == 0 ? qo == k : (k < 8 && qd == k);
+    const bool active = mode == 1 && k < 8 && act == k && g_lockSet.load() != 0;
+    const bool pr = pressedTap && zone == 1 && pressIdx == k;
+    const ImU32 fill = queued ? WH(238) : (active ? WH(70) : (pr ? WH(60) : WH(24)));
+    dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), fill, rr);
+    dl->AddRect(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), queued ? WH(255) : (active ? WH(215) : WH(80)), rr, 0, active ? bw * 1.8f : bw);
+    chip_text(dl, font, fs, r, pad * 0.6f, queued ? BK(255) : WH(245), label(k));
+  }
+  dl->PopClipRect();
+  const float fw = 34.f * sc;                                       // fade the edges so it is clear there is more to scroll to
+  if (scr > 2.f) dl->AddRectFilledMultiColor(ImVec2(sx0, y0), ImVec2(sx0 + fw, y1), BK(190), BK(0), BK(0), BK(190));
+  if (scr < maxScroll - 2.f) dl->AddRectFilledMultiColor(ImVec2(sx1 - fw, y0), ImVec2(sx1, y1), BK(0), BK(170), BK(170), BK(0));
+  if (maxScroll > 0.f) {                                            // position line
+    const float ty = y1 - 2.5f * sc, th = fmaxf(24.f * sc, viewW * viewW / contentW);
+    const float tx = sx0 + (viewW - th) * (scr / maxScroll);
+    dl->AddRectFilled(ImVec2(sx0, ty), ImVec2(sx1, ty + 1.5f * sc), WH(30));
+    dl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + th, ty + 1.5f * sc), WH(150));
+  }
 }
