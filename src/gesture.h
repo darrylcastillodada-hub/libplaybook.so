@@ -1,12 +1,14 @@
 // gesture.h - double-tap detector used to open / close the play bar.
 // Pure logic (no Android, no ImGui) so it can be tested on a PC. It is fed every touch that is NOT for the bar and never
 // swallows anything: the game still receives all of those touches.
+// v1.6: the zone is the LEFT side of the screen, next to the movement stick (it used to be the top centre).
 #pragma once
 #include <math.h>
 
 struct DoubleTap {
-  // where the gesture counts, as fractions of the screen: the top centre (crowd / background, no game controls there)
-  float zx0 = 0.34f, zx1 = 0.66f, zy0 = 0.00f, zy1 = 0.34f;
+  // where the gesture counts, as fractions of the screen: the left side, from a little below the top down to the bottom edge, so it covers
+  // the movement stick and the court next to it. The right side (shoot / pass buttons) and the centre never count.
+  float zx0 = 0.00f, zx1 = 0.34f, zy0 = 0.28f, zy1 = 1.00f;
   long long tapMs = 280;        // a tap: finger down for at most this long
   long long gapMs = 380;        // the second tap must start within this long after the first one ended
   float slopFrac = 0.040f;      // finger movement allowed inside one tap, as a fraction of the screen height
