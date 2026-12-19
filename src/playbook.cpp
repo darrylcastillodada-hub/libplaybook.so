@@ -110,7 +110,8 @@ static std::atomic<void *> g_lockTeam(nullptr);
 static std::atomic<int> g_lockSet(0), g_lockSlot(-1);
 static std::atomic<unsigned long long> g_lockUntil(0);
 static std::atomic<bool> g_relDef(false), g_forceBuild(false);
-static std::atomic<long long> g_uiTouch(0);                  // last time the tab was drawn (ms)
+static std::atomic<long long> g_uiTouch(0);                  // last time the bar OR the closed-state hook was drawn (ms)
+static std::atomic<long long> g_barTouch(0);                 // last time the OPEN bar was drawn (ms)
 static std::atomic<int> g_curSide(-1);                       // side detected by the last pump
 static std::atomic<int> g_sideSel(0);                        // 0 auto, 1 = side 0, 2 = side 1
 static bool g_ready = false;
@@ -331,20 +332,27 @@ static void exec_def(int side, int slot) {
 
 static void pb_pump() {
   verify_tick();
-  const bool uiOpen = now_ms() - g_uiTouch.load() < 1500;
+  const long long nowMs = now_ms();
+  const bool uiOpen = nowMs - g_uiTouch.load() < 1500;              // the overlay is alive (bar open, or closed and waiting for a double tap)
+  const bool barOpen = nowMs - g_barTouch.load() < 1500;            // the bar itself is showing
   const bool pend = q_off.load() >= 0 || q_def.load() >= 0 || g_relDef.load();
   if (!uiOpen && !pend) return;
   const unsigned long long now = g_tick.load();
-  const int side = detect_side();
+  // v1.6: the side is looked up every 20 ticks, not on every tick (up to 10 game calls each); a pending request always looks it up fresh
+  static unsigned long long lastDetect = 0; static int side = -1;
+  if (pend || barOpen || side < 0 || now - lastDetect >= 20 || g_forceBuild.load()) { side = detect_side(); lastDetect = now; }
   g_curSide = side;
   if (g_relDef.exchange(false)) {                                   // "release": give the AI its own defense back
     g_lockSet = 0; g_lockTeam = nullptr; g_lockSlot = -1;
     if (f_SetDefPc) f_SetDefPc(0);
     setmsg("defense released (auto)");
   }
+  // v1.6: the play list is rebuilt when it is empty, when the team button was pressed, about every 240 ticks while the bar is open (so it
+  // follows a playbook change) and only about every 1800 ticks while it is closed (it just has to be ready for the next double tap)
   static unsigned long long lastBuild = 0;
-  if (uiOpen && side >= 0 && (g_forceBuild.exchange(false) || now - lastBuild >= 120 || g_offN[side] == 0)) {
-    rebuild_off(side); lastBuild = now;
+  if (uiOpen && side >= 0) {
+    const unsigned long long every = barOpen ? 240ull : 1800ull;
+    if (g_forceBuild.exchange(false) || g_offN[side] == 0 || now - lastBuild >= every) { rebuild_off(side); lastBuild = now; }
   }
   const bool live = (!f_InProgress || B(f_InProgress())) && (!f_IsPaused || !B(f_IsPaused()));
   int qo = q_off.load();
@@ -404,7 +412,7 @@ static bool hook1(void *h, const char *name, void *repl, void **orig) {
 void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   if (g_ready) return;
   s_log = logfn;
-  pblog("playbook module v1.5");
+  pblog("playbook module v1.6");
   if (gameLib && gameLib[0]) snprintf(PB_GAME_LIB, sizeof PB_GAME_LIB, "%s", gameLib);
   void *h = dlopen(PB_GAME_LIB, RTLD_NOW | RTLD_NOLOAD);
   if (!h) { pblog("game library not loaded (%s)", PB_GAME_LIB); return; }
@@ -431,7 +439,7 @@ void pb_init(const char *gameLib, void (*logfn)(const char *)) {
   sym(h, "_Z30GlobalData_SetPlaycallMessages19GLOBALDATA_SHOWTYPE", f_SetMsgs);
   sym(h, "_Z17Game_IsInProgressv", f_InProgress);
   sym(h, "_Z13Game_IsPausedv", f_IsPaused);
-  if (!f_IsPaused) sym(h, "_Z18Game_IsGamePausedv", f_IsPaused);
+  if (!f_IsPaused) sym(h, "_Z17Game_IsGamePausedv", f_IsPaused);
   sym(h, "_Z42Cch_GetPlayerGameBallHandlerOrPassReceiverv", f_BallHandler);
   sym(h, "_Z10VCLocalizev", f_VCLocalize);
   sym(h, "_ZN10VCLOCALIZE9GetStringE10string_crc", f_LocGet);
@@ -499,7 +507,7 @@ static void chip_text(ImDrawList *dl, ImFont *font, float fs, const BRect &r, fl
 // Draws the bar into the current (borderless, background-less) window, whose size is w x h. sc = UI scale.
 // closeMenu: set when the user picked something or pressed X. dragDX/dragDY: how far the grip was dragged this frame.
 void pb_bar(float w, float h, float sc, bool &closeMenu, float &dragDX, float &dragDY) {
-  g_uiTouch = now_ms();
+  g_uiTouch = now_ms(); g_barTouch = g_uiTouch.load();
   dragDX = dragDY = 0.f;
   ImGuiIO &io = ImGui::GetIO();
   ImDrawList *dl = ImGui::GetWindowDrawList();
