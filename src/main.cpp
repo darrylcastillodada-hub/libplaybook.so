@@ -132,16 +132,21 @@ static void load_cfg() {
     strcpy(dot, ".cfg");
     if (FILE *f = fopen(path, "r")) {
       char line[160];
+      bool customBlocks = false;
       while (fgets(line, sizeof line, f)) {
         float x0, y0, x1, y1;
         if (sscanf(line, " zone = %f , %f , %f , %f", &x0, &y0, &x1, &y1) == 4 && x0 >= 0.f && x1 <= 1.f && x0 < x1 && y0 >= 0.f && y1 <= 1.f && y0 < y1) {
           g_dt.zx0 = x0; g_dt.zy0 = y0; g_dt.zx1 = x1; g_dt.zy1 = y1;
+        } else if (sscanf(line, " block = %f , %f , %f , %f", &x0, &y0, &x1, &y1) == 4 && x0 >= 0.f && x1 <= 1.f && x0 < x1 && y0 >= 0.f && y1 <= 1.f && y0 < y1) {
+          if (!customBlocks) { g_dt.nblk = 0; customBlocks = true; }      // block= lines in the cfg replace the built-in ones
+          if (g_dt.nblk < DoubleTap::MAXB) g_dt.blk[g_dt.nblk++] = {x0, y0, x1, y1};
         }
       }
       fclose(f);
     }
   }
-  logf_("gesture zone: x %.2f-%.2f, y %.2f-%.2f", g_dt.zx0, g_dt.zx1, g_dt.zy0, g_dt.zy1);
+  logf_("gesture zone: x %.2f-%.2f, y %.2f-%.2f, %d blocked spots", g_dt.zx0, g_dt.zx1, g_dt.zy0, g_dt.zy1, g_dt.nblk);
+  for (int i = 0; i < g_dt.nblk; i++) logf_("gesture block %d: x %.2f-%.2f, y %.2f-%.2f", i, g_dt.blk[i].x0, g_dt.blk[i].x1, g_dt.blk[i].y0, g_dt.blk[i].y1);
 }
 
 // ---------------------------------------------------------------- touch input
@@ -296,7 +301,12 @@ static void draw_ui(int W, int H) {
       const ImVec2 a(g_dt.zx0 * W, g_dt.zy0 * H), b(g_dt.zx1 * W, g_dt.zy1 * H);
       fg->AddRectFilled(a, b, IM_COL32(255, 255, 255, 14), 12.f * sc);
       fg->AddRect(a, b, IM_COL32(255, 255, 255, 80), 12.f * sc, 0, 1.2f * sc);
-      const char *t = "Double-tap here for the playbook";   // the zone is drawn on the right side (gesture.h)
+      for (int i = 0; i < g_dt.nblk; i++) {            // the controller spots that never count
+        const ImVec2 ba(g_dt.blk[i].x0 * W, g_dt.blk[i].y0 * H), bb(g_dt.blk[i].x1 * W, g_dt.blk[i].y1 * H);
+        fg->AddRectFilled(ba, bb, IM_COL32(220, 40, 40, 46), 8.f * sc);
+        fg->AddRect(ba, bb, IM_COL32(220, 60, 60, 120), 8.f * sc, 0, 1.2f * sc);
+      }
+      const char *t = "Double-tap anywhere on this side";   // the zone is drawn on the right side (gesture.h)
       const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize() * 0.95f, FLT_MAX, 0.f, t);
       drawPill(t, (a.x + b.x) * 0.5f - ts.x * 0.5f - 8.f * sc, (a.y + b.y) * 0.5f - ts.y * 0.5f);
     } else if (toast) {
@@ -514,7 +524,7 @@ static void *installer(void *) {
 }
 
 __attribute__((constructor)) static void playbook_init() {
-  logf_("libplaybook v1.7 loaded");
+  logf_("libplaybook v1.8 loaded");
   load_cfg();
   pthread_t th;
   pthread_create(&th, nullptr, installer, nullptr);
